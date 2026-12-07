@@ -156,22 +156,27 @@ async def handle_text(message: Message, bot: Bot, engine: AIEngine) -> None:
 @router.callback_query(F.data.startswith("del:"))
 async def handle_delete(callback: CallbackQuery, sheets: SheetsClient) -> None:
     """The "Delete record" button on the confirmation card."""
+    # Callback data: 'del:<month tab>:<row>' — the tab is needed to find the
+    # row, because each month lives in its own worksheet.
     raw = (callback.data or "").removeprefix("del:")
+    tab, separator, raw_row = raw.rpartition(":")
     try:
-        row_index = int(raw)
+        row_index = int(raw_row) if separator and tab else None
     except ValueError:
+        row_index = None
+    if row_index is None:
         await callback.answer("The button is stale, the record is already deleted", show_alert=True)
         return
     try:
-        await sheets.delete_row(row_index)
+        await sheets.delete_row(tab, row_index)
     except Exception as exc:
-        logger.exception("Failed to delete row %s", row_index)
+        logger.exception("Failed to delete row %s from tab %r", row_index, tab)
         await callback.answer(f"Could not delete: {str(exc)[:160]}", show_alert=True)
         return
     message = callback.message
     if isinstance(message, Message):
         with suppress(Exception):
-            await message.edit_text(f"🗑 The record in row {row_index} has been deleted.")
+            await message.edit_text(f"🗑 Row {row_index} deleted from {tab}.")
     await callback.answer("Record deleted ✅")
 
 
@@ -197,7 +202,8 @@ async def _process_receipt(
     except Exception:
         logger.exception("Error while processing a receipt photo")
         await _safe_edit(
-            status, UNRECOGNIZED_TEMPLATE.format(reason="a technical error, see the logs for details")
+            status,
+            UNRECOGNIZED_TEMPLATE.format(reason="a technical error, see the logs for details"),
         )
         return
     if not extraction.is_readable or extraction.total_amount is None:
@@ -215,11 +221,13 @@ async def _process_receipt(
         source="photo",
     )
     try:
-        row_index = await sheets.add_expense(record)
+        tab, row_index = await sheets.add_expense(record)
     except Exception:
         logger.exception("Failed to save the expense to the spreadsheet")
         await _safe_edit(
-            status, "⚠️ The receipt was recognized, but saving it to Google Sheets failed. Try again later."
+            status,
+            "⚠️ The receipt was recognized, but saving it to Google Sheets failed. "
+            "Try again later.",
         )
         return
 
@@ -227,10 +235,14 @@ async def _process_receipt(
     if row_index >= 2:
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🗑 Delete record", callback_data=f"del:{row_index}")]
+                [
+                    InlineKeyboardButton(
+                        text="🗑 Delete record", callback_data=f"del:{tab}:{row_index}"
+                    )
+                ]
             ]
         )
-    await _safe_edit(status, _format_expense_card(record, row_index), reply_markup=keyboard)
+    await _safe_edit(status, _format_expense_card(record, tab, row_index), reply_markup=keyboard)
 
 
 async def _typing(bot: Bot, message: Message) -> None:
@@ -239,7 +251,7 @@ async def _typing(bot: Bot, message: Message) -> None:
         await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
 
 
-def _format_expense_card(record: Expense, row_index: int) -> str:
+def _format_expense_card(record: Expense, tab: str, row_index: int) -> str:
     """The confirmation card (HTML); every value from the receipt is escaped."""
     lines = [
         "✅ <b>Expense saved</b>",
@@ -250,8 +262,11 @@ def _format_expense_card(record: Expense, row_index: int) -> str:
         f"🏷 <b>Category:</b> {html.escape(record.category)}",
     ]
     if record.items_summary:
-        lines.append(f"🧾 <b>Items:</b> {html.escape(record.items_summary[:200])}")
-    lines.append(f"📄 <b>Spreadsheet row:</b> #{row_index}")
+        items = record.items_summary
+        if len(items) > 600:
+            items = items[:600].rstrip() + "…"
+        lines.append(f"🧾 <b>Items:</b> {html.escape(items)}")
+    lines.append(f"📄 <b>Spreadsheet:</b> {html.escape(tab)} · row #{row_index}")
     return "\n".join(lines)
 
 
@@ -349,7 +364,6 @@ async def main() -> None:
     sheets = SheetsClient(
         sheet_id=settings.GOOGLE_SHEET_ID,
         credentials_file=settings.google_credentials_file,
-        worksheet_name=settings.SHEET_NAME,
     )
     try:
         await sheets.connect()

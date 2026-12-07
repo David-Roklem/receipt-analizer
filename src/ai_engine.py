@@ -3,7 +3,12 @@
 Cost-saving decisions (on purpose):
 - provider and model come from .env through the factory in src/llm.py
   (default: gpt-6-luna, the cheapest OpenAI vision model);
-- temperature=0 and at most one retry (.with_retry(stop_after_attempt=2));
+- temperature is not set at all (the gpt-6 models reject the parameter — see
+  README, "Model choice"); at most one retry per chain
+  (.with_retry(stop_after_attempt=2));
+- two-tier vision: the cheap primary model runs first, and the more accurate
+  OPENAI_FALLBACK_MODEL is called at most once, only when the first result is
+  weak (see is_weak_extraction);
 - receipt photos are resized to 1024px / JPEG-80 before upload — fewer input tokens;
 - the chat history of the agent is trimmed (pre_model_hook + RemoveMessage).
 """
@@ -62,7 +67,13 @@ Strict rules:
    No conversions and no exchange rates.
 7. category — strictly one of: Groceries, Cafes and restaurants, Transport, Health,
    Home and household, Clothing, Entertainment, Subscriptions and telecom, Other.
-8. items_summary — the 2–3 main receipt items, comma-separated.
+8. merchant — the store name in Latin script: transliterate the printed name or
+   use the common English name (for example, 'Yerevan City' for 'Երևան Սիթի').
+9. items_summary — REQUIRED, never omit it: the full list of purchased items with
+   prices, translated into English, items separated by '; '. Include quantity or
+   weight when printed; include delivery and service lines if they are part of the
+   total. Example: 'chicken mince 0.896 kg — 2190; sour cream 400g — 820; plastic
+   bag — 50; delivery — 100'. null is allowed only when the receipt is unreadable.
 """
 
 AGENT_SYSTEM_PROMPT = """\
@@ -127,6 +138,23 @@ def compress_receipt_image(raw: bytes) -> bytes:
         return buffer.getvalue()
 
 
+def is_weak_extraction(extraction: ReceiptExtraction) -> bool:
+    """True if the primary (cheap) vision model result is not good enough
+    and deserves one retry with the more accurate fallback model.
+
+    Weak means: the receipt was declared unreadable, the item list is empty,
+    some item names were not read ("unclear"), or the merchant is missing.
+    """
+    if not extraction.is_readable:
+        return True
+    items = (extraction.items_summary or "").strip().lower()
+    if not items:
+        return True
+    if "unclear" in items or "unreadable" in items:
+        return True
+    return not extraction.merchant
+
+
 class AIEngine:
     """All LLM features of the bot: the vision chain, the ReAct agent, the report digest."""
 
@@ -134,17 +162,33 @@ class AIEngine:
         self._sheets = sheets
         self._settings = settings
 
-        # Vision model (gpt-6-luna by default). The factory picks the provider
-        # from LLM_PROVIDER; temperature=0 and max_retries=0 are set there.
-        # The only retry is .with_retry() below (one repeat at most).
+        # Vision: the cheap primary model first (gpt-6-luna by default), and a
+        # more accurate fallback model (gpt-6.1-terra by default) for one retry
+        # when the first result is weak. The factory picks the provider from
+        # LLM_PROVIDER; temperature is not set there (the gpt-6 models reject
+        # the parameter) and max_retries=0 is set there. The only API retry is
+        # .with_retry() on each chain (one repeat at most).
         vision_llm = create_chat_model(settings, timeout=60.0)
+        fallback_settings = settings.model_copy(
+            update={"OPENAI_MODEL": settings.OPENAI_FALLBACK_MODEL}
+        )
+        fallback_llm = create_chat_model(fallback_settings, timeout=90.0)
         # LCEL chain: system prompt + multimodal message -> a Pydantic schema.
-        self._extraction_chain: Runnable = ChatPromptTemplate.from_messages(
+        receipt_prompt = ChatPromptTemplate.from_messages(
             [
                 ("system", RECEIPT_SYSTEM_PROMPT),
                 MessagesPlaceholder("messages"),
             ]
-        ) | vision_llm.with_structured_output(ReceiptExtraction).with_retry(stop_after_attempt=2)
+        )
+        self._extraction_chain: Runnable = (
+            receipt_prompt
+            | vision_llm.with_structured_output(ReceiptExtraction).with_retry(stop_after_attempt=2)
+        )
+        self._fallback_chain: Runnable = (
+            receipt_prompt
+            | fallback_llm.with_structured_output(ReceiptExtraction)
+            .with_retry(stop_after_attempt=2)
+        )
 
         # Model for the chat agent and the monthly digest.
         chat_llm = create_chat_model(settings, timeout=90.0)
@@ -179,17 +223,32 @@ class AIEngine:
             pre_model_hook=trim_history,
         )
         logger.info(
-            "AIEngine ready: provider=%s, model=%s, agent history=%s messages",
+            "AIEngine ready: provider=%s, model=%s, fallback model=%s, agent history=%s messages",
             settings.LLM_PROVIDER,
             settings.OPENAI_MODEL,
+            settings.OPENAI_FALLBACK_MODEL,
             history_limit,
         )
 
     async def extract_receipt(self, image_bytes: bytes) -> ReceiptExtraction:
-        """Compress the photo and extract receipt data with the vision model."""
+        """Compress the photo and extract receipt data: the primary vision
+        model first, one retry with the fallback model if the result is weak."""
         compressed = compress_receipt_image(image_bytes)
+        message = self._receipt_message(compressed)
+        extraction = await self._invoke_extraction(self._extraction_chain, message)
+        if not is_weak_extraction(extraction):
+            return extraction
+        logger.info(
+            "Weak result from %s — retrying once with %s",
+            self._settings.OPENAI_MODEL,
+            self._settings.OPENAI_FALLBACK_MODEL,
+        )
+        return await self._invoke_extraction(self._fallback_chain, message)
+
+    def _receipt_message(self, compressed: bytes) -> HumanMessage:
+        """The multimodal user message with the compressed receipt photo."""
         encoded = base64.b64encode(compressed).decode("ascii")
-        human_message = HumanMessage(
+        return HumanMessage(
             content=[
                 {"type": "text", "text": "Extract the expense data from this receipt photo."},
                 {
@@ -198,7 +257,9 @@ class AIEngine:
                 },
             ]
         )
-        extraction = await self._extraction_chain.ainvoke({"messages": [human_message]})
+
+    async def _invoke_extraction(self, chain: Runnable, message: HumanMessage) -> ReceiptExtraction:
+        extraction = await chain.ainvoke({"messages": [message]})
         if not isinstance(extraction, ReceiptExtraction):
             raise TypeError(f"The vision model returned an unexpected type: {type(extraction)!r}")
         return extraction
@@ -281,7 +342,8 @@ class AIEngine:
                 currency: currency code (AMD, RUB, USD, EUR, etc.).
                 category: a category from the list below; when in doubt — "Other".
                 date: the expense date 'YYYY-MM-DD'; null means today.
-                items_summary: an optional short note.
+                items_summary: the optional full item list with prices,
+                    in the 'name — price; name — price' format.
 
             Allowed categories: Groceries, Cafes and restaurants, Transport, Health,
             Home and household, Clothing, Entertainment, Subscriptions and telecom, Other.
@@ -301,13 +363,13 @@ class AIEngine:
                 source="text",
             )
             try:
-                row_index = await sheets.add_expense(record)
+                tab, row_index = await sheets.add_expense(record)
             except Exception as exc:
                 return f"Error writing to the spreadsheet: {exc}"
             return (
                 f"OK: expense saved — {record.merchant}, {money(record.amount)} "
                 f"{record.currency}, category «{record.category}», "
-                f"{day.isoformat()} (row {row_index})."
+                f"{day.isoformat()} (row {row_index} in the '{tab}' tab)."
             )
 
         return [get_recent_expenses, get_category_totals, add_expense]

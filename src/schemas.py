@@ -117,7 +117,11 @@ class ReceiptExtraction(BaseModel):
     )
     merchant: str | None = Field(
         default=None,
-        description="Store or service name (as printed on the receipt).",
+        description=(
+            "Store or service name in Latin script: transliterate the printed name "
+            "or use the common English name (for example, 'Yerevan City' for "
+            "'Երևան Սիթի')."
+        ),
     )
     total_amount: float | None = Field(
         default=None,
@@ -134,8 +138,14 @@ class ReceiptExtraction(BaseModel):
         description="Expense category from the fixed list (for an unreadable receipt — 'Other').",
     )
     items_summary: str | None = Field(
-        default=None,
-        description="2–3 main receipt items, comma-separated, short.",
+        description=(
+            "REQUIRED — never omit this field: the full list of purchased items "
+            "with prices, translated into English, items separated by '; '. "
+            "Include quantity or weight when printed; include delivery and service "
+            "lines if they are part of the total. Example: 'chicken mince 0.896 kg "
+            "— 2190; sour cream 400g — 820; plastic bag — 50; delivery — 100'. "
+            "null is allowed only when the receipt is unreadable."
+        ),
     )
 
     @field_validator("date")
@@ -149,7 +159,9 @@ class ReceiptExtraction(BaseModel):
         # The two strings below are user-facing (shown in the bot's reply).
         if self.is_readable and self.total_amount is None:
             self.is_readable = False
-            self.unreadable_reason = self.unreadable_reason or "the total amount could not be determined"
+            self.unreadable_reason = (
+                self.unreadable_reason or "the total amount could not be determined"
+            )
         if not self.is_readable and not self.unreadable_reason:
             self.unreadable_reason = "the receipt is unreadable"
         return self
@@ -159,6 +171,7 @@ class Expense(BaseModel):
     """One row of the expense journal in Google Sheets."""
 
     row_index: int | None = None
+    worksheet: str | None = None  # month tab title, e.g. 'December 2026'
     date: date
     merchant: str
     category: str
@@ -192,7 +205,9 @@ class Expense(BaseModel):
         }
 
     @classmethod
-    def from_row(cls, row: Sequence[object], row_index: int | None = None) -> Expense | None:
+    def from_row(
+        cls, row: Sequence[object], row_index: int | None = None, worksheet: str | None = None
+    ) -> Expense | None:
         """Parse a spreadsheet row; None if the row is empty or broken."""
         cells = ["" if cell is None else str(cell).strip() for cell in row]
         if not any(cells):
@@ -206,6 +221,7 @@ class Expense(BaseModel):
             return None
         return cls(
             row_index=row_index,
+            worksheet=worksheet,
             date=date.fromisoformat(day),
             merchant=cells[1] or "Not specified",
             category=cells[2] if cells[2] in CATEGORIES else "Other",

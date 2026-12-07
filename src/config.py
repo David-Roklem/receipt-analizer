@@ -31,11 +31,13 @@ class Settings(BaseSettings):
     # --- OpenAI (settings for the "openai" provider) ---
     OPENAI_API_KEY: str
     OPENAI_MODEL: str = "gpt-6-luna"
+    # The more accurate (and pricier) vision model for the single retry when
+    # the primary model's extraction is weak; see src/ai_engine.py.
+    OPENAI_FALLBACK_MODEL: str = "gpt-6.1-terra"
 
     # --- Google Sheets ---
     GOOGLE_SHEET_ID: str
     GOOGLE_CREDENTIALS_PATH: str = "credentials.json"
-    SHEET_NAME: str = "Expenses"  # worksheet (tab) name, created automatically
 
     # --- Monthly report ---
     TIMEZONE: str = "UTC"

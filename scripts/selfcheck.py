@@ -29,7 +29,7 @@ from langgraph.prebuilt import create_react_agent
 from PIL import Image
 
 import src.bot  # noqa: F401  (checks that the whole bot module imports)
-from src.ai_engine import AIEngine, compress_receipt_image
+from src.ai_engine import AIEngine, compress_receipt_image, is_weak_extraction
 from src.config import Settings
 from src.llm import ProviderNotAvailableError, create_chat_model
 from src.monthly_report import build_summary
@@ -94,7 +94,7 @@ def check_helpers() -> None:
 
 def check_schemas() -> None:
     broken = ReceiptExtraction(
-        is_readable=True, total_amount=None, currency="AMD", category="Other"
+        is_readable=True, total_amount=None, currency="AMD", category="Other", items_summary=None
     )
     assert broken.is_readable is False and broken.unreadable_reason
 
@@ -105,7 +105,7 @@ def check_schemas() -> None:
         total_amount=2500.0,
         currency="AMD",
         category="Groceries",
-        items_summary="bread, milk",
+        items_summary="bread 400g — 150; milk 1l — 250",
     )
     assert receipt.date == "2025-03-05"
 
@@ -132,6 +132,29 @@ def check_schemas() -> None:
     assert parsed.amount == 2500.0 and parsed.date == date(2025, 3, 5)
     assert Expense.from_row(["", "", "", "", "", "", ""]) is None
     print("✓ Pydantic schemas (receipt, expense, guard against empty totals)")
+
+
+def check_weak_extraction() -> None:
+    """The two-tier trigger: which primary-model results deserve a fallback retry."""
+    strong = ReceiptExtraction(
+        is_readable=True,
+        date="05.03.2025",
+        merchant="Coffee shop",
+        total_amount=2500.0,
+        currency="AMD",
+        category="Cafes and restaurants",
+        items_summary="latte — 1200; croissant — 1300",
+    )
+    assert not is_weak_extraction(strong)
+
+    def variant(**changes: object) -> ReceiptExtraction:
+        return strong.model_copy(update=changes)
+
+    assert is_weak_extraction(variant(is_readable=False, unreadable_reason="blurry"))
+    assert is_weak_extraction(variant(items_summary=None))
+    assert is_weak_extraction(variant(items_summary="item name unclear — 100"))
+    assert is_weak_extraction(variant(merchant=None))
+    print("✓ weak-extraction detection (the two-tier retry trigger)")
 
 
 def check_report_aggregation() -> None:
@@ -238,11 +261,7 @@ def check_engine_construction() -> None:
         OPENAI_MODEL="gpt-6-luna",
         GOOGLE_SHEET_ID="dummy-sheet-id",
     )
-    sheets = SheetsClient(
-        sheet_id="dummy",
-        credentials_file=Path("credentials.json"),
-        worksheet_name="Expenses",
-    )
+    sheets = SheetsClient(sheet_id="dummy", credentials_file=Path("credentials.json"))
     engine = AIEngine(sheets=sheets, settings=settings)
     assert engine is not None
     print("✓ AIEngine: chains and the agent build (no network, no tokens)")
@@ -271,7 +290,9 @@ async def check_agent_graph() -> None:
     config = {"configurable": {"thread_id": "selfcheck"}}
     first = await agent.ainvoke({"messages": [HumanMessage(content="hi")]}, config=config)
     assert first["messages"][-1].content == "ok"
-    second = await agent.ainvoke({"messages": [HumanMessage(content="one more question")]}, config=config)
+    second = await agent.ainvoke(
+        {"messages": [HumanMessage(content="one more question")]}, config=config
+    )
     assert second["messages"][-1].content == "ok"
     state = await agent.aget_state(config)
     assert len(state.values.get("messages", [])) <= 3
@@ -290,6 +311,7 @@ async def main() -> None:
     _force_utf8_console()
     check_helpers()
     check_schemas()
+    check_weak_extraction()
     check_report_aggregation()
     check_image_compression()
     check_llm_factory()

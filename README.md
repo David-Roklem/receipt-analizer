@@ -1,10 +1,11 @@
 # receipt-analyzer — a Telegram bot that tracks expenses from receipt photos
 
-You send the bot a photo of a receipt → OpenAI Vision (**gpt-6-luna**, the
-cheapest vision model) extracts the date, store, amount, currency and
-category → the record goes to Google Sheets. You can ask about your expenses
-in plain text, and on the 1st of each month the bot sends you an analytical
-digest for the previous month.
+You send the bot a photo of a receipt → OpenAI Vision (the cheap
+**gpt-6-luna** first, with one automatic **gpt-6.1-terra** retry when the
+first pass is weak) extracts the date, store, amount, currency, category
+and the full item list → the record goes to the month's own tab in Google
+Sheets. You can ask about your expenses in plain text, and on the 1st of
+each month the bot sends you an analytical digest for the previous month.
 
 ## Features
 
@@ -12,8 +13,14 @@ digest for the previous month.
   1024px / JPEG-80 before upload (direct vision token savings), the output is
   strictly validated against a Pydantic schema (`with_structured_output`),
   and hallucinations are blocked: a blurry receipt = an honest refusal.
+  The record carries the **full item list with prices** (translated to English)
+  and the merchant name in Latin script. Recognition is two-tier: gpt-6-luna
+  runs first, and gpt-6.1-terra retries once, only when the first result is
+  weak (see "Model choice").
 - 📄 **Images sent as files** (mime `image/*`) are handled the same way as photos.
 - 🗑 **An inline delete button** for the record — right on the confirmation card.
+- 📅 **Monthly tabs**: each month's expenses live in their own worksheet
+  ('December 2026'), created automatically on the first record of the month.
 - 💬 **Free-form questions**: "How much did I spend on groceries this month?",
   "Show my last 5 receipts" — a light ReAct agent (LangGraph + `MemorySaver`)
   with tools that read and aggregate Google Sheets.
@@ -26,8 +33,9 @@ digest for the previous month.
 
 ## Stack
 
-aiogram 3 (long polling) · LangChain LCEL + LangGraph · gpt-6-luna ·
-gspread (Google Sheets) · Pillow · APScheduler · pydantic-settings · uv
+aiogram 3 (long polling) · LangChain LCEL + LangGraph · gpt-6-luna +
+gpt-6.1-terra fallback · gspread (Google Sheets) · Pillow · APScheduler ·
+pydantic-settings · uv
 
 ## Project structure
 
@@ -38,7 +46,7 @@ gspread (Google Sheets) · Pillow · APScheduler · pydantic-settings · uv
 | `src/config.py` | reading and validating settings (pydantic-settings) |
 | `src/llm.py` | the chat model factory: the single place where the LLM provider is chosen |
 | `src/schemas.py` | Pydantic models for the receipt / expense / summary + date and money helpers |
-| `src/sheets.py` | the gspread wrapper: headers, add, delete, select, aggregate |
+| `src/sheets.py` | the gspread wrapper: monthly tabs, headers, add, delete, select, aggregate |
 | `src/ai_engine.py` | LangChain/LangGraph: the vision chain, the ReAct agent, the digest |
 | `src/monthly_report.py` | collecting month statistics + the LLM digest |
 | `src/bot.py` | the aiogram 3 entry point + APScheduler |
@@ -90,9 +98,11 @@ uv downloads Python (if needed), creates `.venv` and locks the versions in
 
 1. Go to [platform.openai.com](https://platform.openai.com/) → **API keys** →
    *Create new secret key*.
-2. Top up your balance (Billing). The default model is **gpt-6-luna**:
-   recognizing one receipt costs a fraction of a cent (see openai.com/pricing
-   for current prices).
+2. Top up your balance (Billing). The primary model is **gpt-6-luna** —
+   recognizing one receipt costs a fraction of a cent; the fallback
+   **gpt-6.1-terra** is substantially pricier and runs only when the first
+   pass is weak (see "Model choice" and openai.com/pricing for current
+   prices).
 
 ### 5. Set up Google Sheets
 
@@ -114,9 +124,10 @@ uv downloads Python (if needed), creates `.venv` and locks the versions in
    `https://docs.google.com/spreadsheets/d/`**`<THIS_PART>`**`/edit` —
    this is `GOOGLE_SHEET_ID`.
 
-The bot creates the worksheet named in `SHEET_NAME` and its header row
-(Date, Merchant, Category, Amount, Currency, Items, Source) automatically
-on the first start.
+The bot creates a worksheet (tab) for each month — named like
+`December 2026` — together with its header row (Date, Merchant, Category,
+Amount, Currency, Items, Source): the first record of a month creates the
+new tab automatically.
 
 ### 6. Fill in .env
 
@@ -158,11 +169,13 @@ uv run python scripts/selfcheck.py
 
 If a receipt is blurry or cut off, the bot honestly refuses
 ("Could not recognize…") and asks you to retake the photo or type the
-expense as text — **without retrying the LLM** and without extra token costs.
+expense as text. Before that it retries at most once with the more accurate
+fallback model — never a retry loop, so the extra cost is bounded.
 
 ## Changing the model or the provider
 
-- The model: `OPENAI_MODEL` in `.env` (default `gpt-6-luna`).
+- The model: `OPENAI_MODEL` in `.env` (default `gpt-6-luna`); the fallback
+  vision model: `OPENAI_FALLBACK_MODEL` in `.env` (default `gpt-6.1-terra`).
 - The provider: `LLM_PROVIDER=openai` in `.env`. The single place where the
   choice is made is the `create_chat_model()` factory in `src/llm.py`; the
   rest of the code (prompts, schemas, chains, the agent) does not care about
@@ -171,14 +184,36 @@ expense as text — **without retrying the LLM** and without extra token costs.
   intentionally not in the dependencies. If you select one, the bot explains
   what to install (the branch template is in the comments of `src/llm.py`).
 
+### Model choice: luna vs terra
+
+Experiment results on real receipts (Armenian text):
+
+- **gpt-6-luna** is the cheapest, but it often cannot read item names
+  (returns "item name unclear" or misreads them), and its line amounts do
+  not always sum to the printed total.
+- **gpt-6.1-terra** recognizes items and amounts accurately — on a test
+  receipt its line items summed exactly to the printed total — but is
+  substantially more expensive per receipt.
+- The bot therefore runs **two-tier**: `OPENAI_MODEL` (luna) first; if the
+  result is weak — the receipt was declared unreadable, the item list is
+  empty, some item names are "unclear", or the merchant is missing — exactly
+  one retry with `OPENAI_FALLBACK_MODEL` (terra). A clean luna pass costs
+  luna only; a weak pass costs luna + terra.
+- `temperature=0` is intentionally commented out in `src/llm.py`: the gpt-6
+  models **reject the `temperature` parameter**. Extraction is therefore
+  nondeterministic — the same photo can yield slightly different item names
+  between runs.
+
 ## How the budget is saved
 
-- only `gpt-6-luna` — the cheapest OpenAI vision model;
+- gpt-6-luna runs first on every receipt; the substantially more expensive
+  gpt-6.1-terra retries at most once, only when the first pass is weak
+  (see "Model choice");
 - photos are compressed to 1024px / JPEG-80 before upload → several times
   fewer input tokens;
-- at most 1 retry, and only on a temporary API error
-  (`.with_retry(stop_after_attempt=2)`); a physically unreadable photo is
-  never "pushed" with retries;
+- at most 1 retry per chain, and only on a temporary API error
+  (`.with_retry(stop_after_attempt=2)`); a hopeless photo is never "pushed"
+  with repeated retries — the model escalation happens at most once;
 - the monthly report: the math is done in Python, the LLM only gets a small
   JSON;
 - an empty month → the report is built with no LLM call at all.
@@ -194,5 +229,3 @@ expense as text — **without retrying the LLM** and without extra token costs.
 | `Conflict: terminated by other getUpdates` | the bot is already running in another window — stop it |
 | The report arrives "not at 9 am" | set your time zone in `TIMEZONE` |
 | An iPhone sends a HEIC file | retake it as a normal photo (Pillow does not read HEIC) or convert it to JPEG |
-#   r e c e i p t - a n a l i z e r  
- 
