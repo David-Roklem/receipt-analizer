@@ -1,0 +1,402 @@
+"""The Telegram bot entry point (aiogram 3, long polling) with the report scheduler.
+
+Run on Windows:  uv run python -m src.bot
+Stop:            Ctrl+C (polling and the scheduler shut down cleanly).
+
+Comments, log messages and docstrings are in simple English, and so are all
+texts shown to the end user.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import io
+import logging
+import sys
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from datetime import date
+from zoneinfo import ZoneInfo
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatAction, ParseMode
+from aiogram.filters import Command
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    TelegramObject,
+    User,
+)
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from .ai_engine import AIEngine
+from .config import Settings, get_settings
+from .monthly_report import generate_report_text
+from .schemas import Expense, money
+from .sheets import SheetsClient
+
+router = Router(name="receipts")
+
+logger = logging.getLogger(__name__)
+
+MAX_FILE_SIZE = 20 * 1024 * 1024  # Telegram Bot API: getFile allows files up to 20 MB
+TELEGRAM_TEXT_LIMIT = 4096
+
+WELCOME = (
+    "👋 Hi! I'm a receipt-based expense tracking bot.\n\n"
+    "What I can do:\n"
+    "• 📷 Send me a receipt photo — I'll recognize it and log it to Google Sheets.\n"
+    "• 📄 You can also send it as an image file (without Telegram compression).\n"
+    "• 💬 Ask about your expenses: \"How much did I spend on groceries this month?\", "
+    "\"Show my last 5 receipts\".\n"
+    "• ✍️ Log an expense as text: \"Log: taxi 1500 AMD today\".\n\n"
+    "Commands:\n"
+    "/report — an analytical report for the previous month."
+)
+
+UNRECOGNIZED_TEMPLATE = (
+    "❌ Could not recognize the receipt ({reason}). Please retake the photo more "
+    "clearly, or just type the expense to me as text (for example: \"Coffee 2500 AMD\"), "
+    "and I'll add it manually."
+)
+
+
+class WhitelistMiddleware(BaseMiddleware):
+    """Let through to the handlers only the users from ALLOWED_USER_IDS."""
+
+    def __init__(self, allowed_ids: set[int]) -> None:
+        super().__init__()
+        self._allowed_ids = allowed_ids
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict], Awaitable[object]],
+        event: TelegramObject,
+        data: dict,
+    ) -> object | None:
+        user: User | None = data.get("event_from_user")
+        if user is not None and user.id not in self._allowed_ids:
+            logger.warning("Rejected a request from an unknown user %s", user.id)
+            return None
+        return await handler(event, data)
+
+
+# ---------------------------------------------------------------- handlers ---
+
+
+@router.message(Command("start"))
+async def cmd_start(message: Message) -> None:
+    await message.answer(WELCOME)
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(WELCOME)
+
+
+@router.message(Command("report"))
+async def cmd_report(message: Message, bot: Bot, engine: AIEngine, sheets: SheetsClient) -> None:
+    """Run the monthly report by hand — handy for local testing."""
+    status = await message.answer("📊 Gathering statistics for the previous month…")
+    await _typing(bot, message)
+    try:
+        text = await generate_report_text(engine, sheets)
+    except Exception:
+        logger.exception("Failed to build the report")
+        await _safe_edit(status, "⚠️ Could not build the report — see the logs for details.")
+        return
+    await _safe_edit(status, _clip(text), parse_mode=None)
+
+
+@router.message(F.photo)
+async def handle_photo(message: Message, bot: Bot, engine: AIEngine, sheets: SheetsClient) -> None:
+    photo = message.photo[-1] if message.photo else None
+    if photo is None:
+        return
+    await _process_receipt(
+        message=message, bot=bot, engine=engine, sheets=sheets, file_id=photo.file_id
+    )
+
+
+@router.message(F.document & F.document.mime_type.startswith("image/"))
+async def handle_document(
+    message: Message, bot: Bot, engine: AIEngine, sheets: SheetsClient
+) -> None:
+    document = message.document
+    if document is None or (document.file_size or 0) > MAX_FILE_SIZE:
+        await message.answer("⚠️ The file is too large (the limit is 20 MB). Send a smaller photo.")
+        return
+    await _process_receipt(
+        message=message, bot=bot, engine=engine, sheets=sheets, file_id=document.file_id
+    )
+
+
+@router.message(F.text & ~F.text.startswith("/"))
+async def handle_text(message: Message, bot: Bot, engine: AIEngine) -> None:
+    """Free-form text: expense questions and manual input through the ReAct agent."""
+    text = (message.text or "").strip()
+    if not text:
+        return
+    await _typing(bot, message)
+    try:
+        answer = await engine.chat(message.chat.id, text)
+    except Exception:
+        logger.exception("ReAct agent error")
+        await message.answer("⚠️ Could not process the request. Please try again a bit later.")
+        return
+    await message.answer(_clip(answer), parse_mode=None)
+
+
+@router.callback_query(F.data.startswith("del:"))
+async def handle_delete(callback: CallbackQuery, sheets: SheetsClient) -> None:
+    """The "Delete record" button on the confirmation card."""
+    raw = (callback.data or "").removeprefix("del:")
+    try:
+        row_index = int(raw)
+    except ValueError:
+        await callback.answer("The button is stale, the record is already deleted", show_alert=True)
+        return
+    try:
+        await sheets.delete_row(row_index)
+    except Exception as exc:
+        logger.exception("Failed to delete row %s", row_index)
+        await callback.answer(f"Could not delete: {str(exc)[:160]}", show_alert=True)
+        return
+    message = callback.message
+    if isinstance(message, Message):
+        with suppress(Exception):
+            await message.edit_text(f"🗑 The record in row {row_index} has been deleted.")
+    await callback.answer("Record deleted ✅")
+
+
+# ---------------------------------------------------------------- helpers ---
+
+
+async def _process_receipt(
+    *,
+    message: Message,
+    bot: Bot,
+    engine: AIEngine,
+    sheets: SheetsClient,
+    file_id: str,
+) -> None:
+    """The full flow: download -> compress -> recognize -> save -> confirmation card."""
+    status = await message.answer("🔍 Analyzing the receipt…")
+    await _typing(bot, message)
+    try:
+        file = await bot.get_file(file_id)
+        buffer = io.BytesIO()
+        await bot.download_file(file.file_path, destination=buffer)
+        extraction = await engine.extract_receipt(buffer.getvalue())
+    except Exception:
+        logger.exception("Error while processing a receipt photo")
+        await _safe_edit(
+            status, UNRECOGNIZED_TEMPLATE.format(reason="a technical error, see the logs for details")
+        )
+        return
+    if not extraction.is_readable or extraction.total_amount is None:
+        reason = extraction.unreadable_reason or "the receipt is unreadable"
+        await _safe_edit(status, UNRECOGNIZED_TEMPLATE.format(reason=reason))
+        return
+
+    record = Expense(
+        date=date.fromisoformat(extraction.date or date.today().isoformat()),
+        merchant=extraction.merchant or "Not specified",
+        category=extraction.category,
+        amount=extraction.total_amount,
+        currency=extraction.currency.upper(),
+        items_summary=extraction.items_summary or "",
+        source="photo",
+    )
+    try:
+        row_index = await sheets.add_expense(record)
+    except Exception:
+        logger.exception("Failed to save the expense to the spreadsheet")
+        await _safe_edit(
+            status, "⚠️ The receipt was recognized, but saving it to Google Sheets failed. Try again later."
+        )
+        return
+
+    keyboard = None
+    if row_index >= 2:
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🗑 Delete record", callback_data=f"del:{row_index}")]
+            ]
+        )
+    await _safe_edit(status, _format_expense_card(record, row_index), reply_markup=keyboard)
+
+
+async def _typing(bot: Bot, message: Message) -> None:
+    """Show the "typing..." status — not critical, errors are suppressed."""
+    with suppress(Exception):
+        await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+
+
+def _format_expense_card(record: Expense, row_index: int) -> str:
+    """The confirmation card (HTML); every value from the receipt is escaped."""
+    lines = [
+        "✅ <b>Expense saved</b>",
+        "",
+        f"🏪 <b>Merchant:</b> {html.escape(record.merchant)}",
+        f"📅 <b>Date:</b> {record.date.isoformat()}",
+        f"💰 <b>Amount:</b> {html.escape(money(record.amount) + ' ' + record.currency)}",
+        f"🏷 <b>Category:</b> {html.escape(record.category)}",
+    ]
+    if record.items_summary:
+        lines.append(f"🧾 <b>Items:</b> {html.escape(record.items_summary[:200])}")
+    lines.append(f"📄 <b>Spreadsheet row:</b> #{row_index}")
+    return "\n".join(lines)
+
+
+def _clip(text: str) -> str:
+    """Cut the text to the Telegram limit (4096 characters)."""
+    if len(text) <= TELEGRAM_TEXT_LIMIT - 2:
+        return text
+    return text[: TELEGRAM_TEXT_LIMIT - 20] + "…"
+
+
+async def _safe_edit(
+    status: Message, text: str, parse_mode: str | None = None, reply_markup: object = None
+) -> None:
+    try:
+        await status.edit_text(_clip(text), parse_mode=parse_mode, reply_markup=reply_markup)
+    except Exception:
+        logger.exception("Failed to edit the status message")
+
+
+async def _set_bot_commands(bot: Bot) -> None:
+    # Command descriptions are shown in the Telegram menu.
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start", description="How to use the bot"),
+            BotCommand(command="report", description="Report for the previous month"),
+        ]
+    )
+
+
+def _build_scheduler(
+    bot: Bot,
+    engine: AIEngine,
+    sheets: SheetsClient,
+    settings: Settings,
+) -> AsyncIOScheduler:
+    """The scheduler: the report runs on the 1st of each month at REPORT_HOUR (TIMEZONE)."""
+    try:
+        ZoneInfo(settings.TIMEZONE)
+    except Exception as exc:
+        raise ValueError(
+            f"Unknown TIMEZONE={settings.TIMEZONE!r} (use an IANA name, for example 'Asia/Yerevan')"
+        ) from exc
+
+    async def send_monthly_report() -> None:
+        logger.info("APScheduler: building the monthly report")
+        try:
+            text = await generate_report_text(engine, sheets)
+        except Exception:
+            logger.exception("Failed to build the monthly report")
+            return
+        for user_id in settings.ALLOWED_USER_IDS:
+            with suppress(Exception):
+                await bot.send_message(user_id, _clip(text), parse_mode=None)
+        logger.info("Monthly report sent to: %s", sorted(settings.ALLOWED_USER_IDS))
+
+    scheduler = AsyncIOScheduler(timezone=settings.TIMEZONE)
+    scheduler.add_job(
+        send_monthly_report,
+        CronTrigger(day=1, hour=settings.REPORT_HOUR, minute=0, timezone=settings.TIMEZONE),
+        id="monthly_report",
+        name="Monthly expense report",
+        misfire_grace_time=12 * 3600,
+    )
+    return scheduler
+
+
+def _setup_logging() -> None:
+    """Log to the console; on Windows force UTF-8 so emoji do not break the output."""
+    for stream in (sys.stdout, sys.stderr):
+        with suppress(Exception):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)-8s | %(name)-24s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    for noisy in ("httpx", "apscheduler", "openai", "gspread", "google"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+async def main() -> None:
+    _setup_logging()
+    settings = get_settings()
+
+    bot = Bot(
+        token=settings.TELEGRAM_BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher()
+    whitelist = WhitelistMiddleware(settings.ALLOWED_USER_IDS)
+    dp.message.outer_middleware(whitelist)
+    dp.callback_query.outer_middleware(whitelist)
+    dp.include_router(router)
+
+    sheets = SheetsClient(
+        sheet_id=settings.GOOGLE_SHEET_ID,
+        credentials_file=settings.google_credentials_file,
+        worksheet_name=settings.SHEET_NAME,
+    )
+    try:
+        await sheets.connect()
+    except Exception as exc:
+        logger.critical(
+            "Could not connect to Google Sheets: %s\nCheck GOOGLE_SHEET_ID, the file %s, "
+            "and that the spreadsheet is shared with the service account.",
+            exc,
+            settings.google_credentials_file,
+        )
+        raise SystemExit(2) from exc
+
+    engine = AIEngine(sheets=sheets, settings=settings)
+    dp["sheets"] = sheets
+    dp["engine"] = engine
+
+    scheduler = _build_scheduler(bot=bot, engine=engine, sheets=sheets, settings=settings)
+    scheduler.start()
+    logger.info(
+        "Scheduler started: the report runs on the 1st at %02d:00 (%s)",
+        settings.REPORT_HOUR,
+        settings.TIMEZONE,
+    )
+
+    await _set_bot_commands(bot)
+    logger.info("Bot started (long polling). Users: %s", sorted(settings.ALLOWED_USER_IDS))
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        scheduler.shutdown(wait=False)
+        with suppress(Exception):
+            await bot.session.close()
+        logger.info("Bot stopped.")
+
+
+def run() -> None:
+    """Synchronous entry point with a clean Ctrl+C on Windows."""
+    if sys.platform == "win32":
+        # The selector loop shuts down more cleanly on Ctrl+C
+        # (no 'Event loop is closed' noise).
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Stopped by the user (Ctrl+C).")
+
+
+if __name__ == "__main__":
+    run()

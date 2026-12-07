@@ -1,0 +1,313 @@
+"""The AI core: LCEL receipt recognition, a ReAct agent (LangGraph), and the report digest.
+
+Cost-saving decisions (on purpose):
+- provider and model come from .env through the factory in src/llm.py
+  (default: gpt-6-luna, the cheapest OpenAI vision model);
+- temperature=0 and at most one retry (.with_retry(stop_after_attempt=2));
+- receipt photos are resized to 1024px / JPEG-80 before upload — fewer input tokens;
+- the chat history of the agent is trimmed (pre_model_hook + RemoveMessage).
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import io
+import json
+import logging
+import warnings
+from typing import Any
+
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.runnables import Runnable, RunnableLambda
+from langchain_core.tools import BaseTool, tool
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.prebuilt import create_react_agent
+from PIL import Image, ImageOps
+
+from .config import Settings
+from .llm import create_chat_model
+from .schemas import CATEGORIES, Expense, ReceiptExtraction, money, month_bounds, normalize_date
+from .sheets import SheetsClient
+
+logger = logging.getLogger(__name__)
+
+# We intentionally stay on langgraph.prebuilt.create_react_agent (the light
+# langgraph package, without pulling in the big `langchain` package).
+# The langgraph<2 pin guarantees the API stays available.
+warnings.filterwarnings("ignore", message=".*create_react_agent has been moved.*")
+
+MAX_IMAGE_SIDE = 1024
+JPEG_QUALITY = 80
+
+# --- System prompts: they steer the model that works with receipts
+# --- and answers the bot's users.
+
+RECEIPT_SYSTEM_PROMPT = """\
+You are an accurate and careful analyzer of receipt photos.
+Extract structured expense data from the image.
+
+Strict rules:
+1. NEVER invent or "fill in" data. If a value is not visible — return null.
+2. If the photo is blurry, the total is cut off, or it is not a receipt at all —
+   set is_readable=false and briefly state the reason in unreadable_reason (in English).
+3. Set is_readable=true only when the total amount and the point of the purchase
+   are visible.
+4. total_amount — only the final (TOTAL) amount, not a subtotal and not the change.
+5. date — the date from the receipt (YYYY-MM-DD). If the date is not visible — null.
+6. currency — the currency code from the receipt (AMD, RUB, USD, EUR, etc.). If the
+   code is not visible but the amounts are clearly in Armenian drams — AMD.
+   No conversions and no exchange rates.
+7. category — strictly one of: Groceries, Cafes and restaurants, Transport, Health,
+   Home and household, Clothing, Entertainment, Subscriptions and telecom, Other.
+8. items_summary — the 2–3 main receipt items, comma-separated.
+"""
+
+AGENT_SYSTEM_PROMPT = """\
+You are a friendly personal expense assistant built into a Telegram bot.
+Today: {today}.
+
+What you can do:
+- answer questions about expenses (category totals, recent receipts);
+- record expenses from text when the user asks
+  ("record", "add", "log this expense").
+
+Rules:
+- Answer in English, briefly (1–6 sentences), with no Markdown markup:
+  Telegram will not render it.
+- Always include the currency with amounts: "1500 AMD".
+- Look up numbers ONLY through the tools — never answer from memory and never
+  make them up.
+- "How much did I spend on X this month?" → get_category_totals (no argument
+  means the current month; for the previous one pass 'YYYY-MM').
+- "Show my recent receipts" → get_recent_expenses.
+- A request to record an expense → add_expense (translate "today"/"yesterday"
+  into YYYY-MM-DD, today = {today}).
+- After saving, confirm in one line what was added and where.
+"""
+
+DIGEST_SYSTEM_PROMPT = """\
+You are a personal budget financial analyst. The input is a compact JSON with
+a monthly expense summary (totals per currency and category, a comparison with
+the previous month).
+
+Write a lively but concise monthly digest in English:
+1. The total for each currency (and how many receipts that is).
+2. The largest expense categories.
+3. A comparison with the previous month: up or down, and by how many percent.
+4. One or two short observations or money-saving tips.
+
+Requirements: use only the numbers from the JSON, invent nothing; at most
+15 lines; emoji and the "•" marker instead of Markdown; do not mention JSON
+or technical details.
+"""
+
+
+def _agent_system_prompt(state: dict[str, Any]) -> list[SystemMessage]:
+    """Dynamic system prompt: the date is filled in on every request."""
+    return [SystemMessage(content=AGENT_SYSTEM_PROMPT.format(today=dt.date.today().isoformat()))]
+
+
+def compress_receipt_image(raw: bytes) -> bytes:
+    """Shrink a receipt photo in memory: max 1024px on the long side, JPEG quality=80.
+
+    This directly saves OpenAI vision tokens: the price depends on the image size.
+    """
+    with Image.open(io.BytesIO(raw)) as source:
+        image = ImageOps.exif_transpose(source)
+        if image is None:
+            image = source.copy()
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), resample=Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+        return buffer.getvalue()
+
+
+class AIEngine:
+    """All LLM features of the bot: the vision chain, the ReAct agent, the report digest."""
+
+    def __init__(self, sheets: SheetsClient, settings: Settings) -> None:
+        self._sheets = sheets
+        self._settings = settings
+
+        # Vision model (gpt-6-luna by default). The factory picks the provider
+        # from LLM_PROVIDER; temperature=0 and max_retries=0 are set there.
+        # The only retry is .with_retry() below (one repeat at most).
+        vision_llm = create_chat_model(settings, timeout=60.0)
+        # LCEL chain: system prompt + multimodal message -> a Pydantic schema.
+        self._extraction_chain: Runnable = ChatPromptTemplate.from_messages(
+            [
+                ("system", RECEIPT_SYSTEM_PROMPT),
+                MessagesPlaceholder("messages"),
+            ]
+        ) | vision_llm.with_structured_output(ReceiptExtraction).with_retry(stop_after_attempt=2)
+
+        # Model for the chat agent and the monthly digest.
+        chat_llm = create_chat_model(settings, timeout=90.0)
+        self._digest_chain = (
+            ChatPromptTemplate.from_messages(
+                [
+                    ("system", DIGEST_SYSTEM_PROMPT),
+                    ("human", "{summary_json}"),
+                ]
+            )
+            | chat_llm
+            | StrOutputParser()
+        )
+
+        # ReAct agent with in-memory history; the history is trimmed before
+        # every LLM call.
+        history_limit = settings.AGENT_HISTORY_LIMIT
+
+        def trim_history(state: dict[str, Any]) -> dict[str, Any]:
+            messages = state.get("messages", [])
+            if len(messages) <= history_limit:
+                return {}
+            excess = messages[: len(messages) - history_limit]
+            removals = [RemoveMessage(id=message.id) for message in excess if message.id]
+            return {"messages": removals}
+
+        self._agent = create_react_agent(
+            model=chat_llm,
+            tools=self._build_tools(),
+            checkpointer=MemorySaver(),
+            prompt=RunnableLambda(_agent_system_prompt),
+            pre_model_hook=trim_history,
+        )
+        logger.info(
+            "AIEngine ready: provider=%s, model=%s, agent history=%s messages",
+            settings.LLM_PROVIDER,
+            settings.OPENAI_MODEL,
+            history_limit,
+        )
+
+    async def extract_receipt(self, image_bytes: bytes) -> ReceiptExtraction:
+        """Compress the photo and extract receipt data with the vision model."""
+        compressed = compress_receipt_image(image_bytes)
+        encoded = base64.b64encode(compressed).decode("ascii")
+        human_message = HumanMessage(
+            content=[
+                {"type": "text", "text": "Extract the expense data from this receipt photo."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                },
+            ]
+        )
+        extraction = await self._extraction_chain.ainvoke({"messages": [human_message]})
+        if not isinstance(extraction, ReceiptExtraction):
+            raise TypeError(f"The vision model returned an unexpected type: {type(extraction)!r}")
+        return extraction
+
+    async def chat(self, thread_id: str | int, text: str) -> str:
+        """Send a user question to the ReAct agent; thread_id = Telegram chat id."""
+        result = await self._agent.ainvoke(
+            {"messages": [HumanMessage(content=text)]},
+            config={"configurable": {"thread_id": str(thread_id)}},
+        )
+        for message in reversed(result.get("messages", [])):
+            if isinstance(message, AIMessage) and message.content:
+                content = message.content
+                if isinstance(content, list):
+                    content = "".join(
+                        part.get("text", "") for part in content if isinstance(part, dict)
+                    )
+                return str(content).strip()
+        return "Could not get an answer — try rephrasing the question."
+
+    async def generate_monthly_digest(self, summary_json: str) -> str:
+        """Turn a compact monthly JSON summary into a human-readable digest."""
+        result = await self._digest_chain.ainvoke({"summary_json": summary_json})
+        return str(result).strip()
+
+    def _build_tools(self) -> list[BaseTool]:
+        """Agent tools: two for reading/aggregating Google Sheets, one for writing."""
+        sheets = self._sheets
+
+        @tool
+        async def get_recent_expenses(limit: int = 5) -> str:
+            """The latest expense records from the spreadsheet.
+
+            Args:
+                limit: how many latest records to return (default 5, max 30).
+
+            Returns a JSON list: date, merchant, category, amount, currency, items.
+            """
+            try:
+                records = await sheets.get_recent_expenses(limit=max(1, min(limit, 30)))
+            except Exception as exc:
+                return f"Error reading the spreadsheet: {exc}"
+            return json.dumps([record.as_dict() for record in records], ensure_ascii=False)
+
+        @tool
+        async def get_category_totals(month: str | None = None) -> str:
+            """Expense totals by category for a month.
+
+            Args:
+                month: month in 'YYYY-MM' format (for example '2025-06');
+                    if not set — the current month.
+
+            Returns JSON: {"month": "YYYY-MM", "totals": {currency: {category: total}}}.
+            """
+            try:
+                start, end = month_bounds(month)
+            except ValueError as exc:
+                return f"Invalid argument: {exc}"
+            try:
+                totals = await sheets.get_category_totals(start, end)
+            except Exception as exc:
+                return f"Error reading the spreadsheet: {exc}"
+            payload = {"month": start.strftime("%Y-%m"), "totals": totals}
+            return json.dumps(payload, ensure_ascii=False)
+
+        @tool
+        async def add_expense(
+            merchant: str,
+            total_amount: float,
+            currency: str = "AMD",
+            category: str = "Other",
+            date: str | None = None,
+            items_summary: str | None = None,
+        ) -> str:
+            """Save an expense to the spreadsheet by hand.
+
+            Args:
+                merchant: what the money was spent on ("taxi", "coffee", "Pyrkalia").
+                total_amount: the expense amount, a number.
+                currency: currency code (AMD, RUB, USD, EUR, etc.).
+                category: a category from the list below; when in doubt — "Other".
+                date: the expense date 'YYYY-MM-DD'; null means today.
+                items_summary: an optional short note.
+
+            Allowed categories: Groceries, Cafes and restaurants, Transport, Health,
+            Home and household, Clothing, Entertainment, Subscriptions and telecom, Other.
+            """
+            day_iso = normalize_date(date)
+            if date and day_iso is None:
+                return f"Error: could not parse the date {date!r}; pass 'YYYY-MM-DD' or null."
+            day = dt.date.fromisoformat(day_iso or dt.date.today().isoformat())
+            chosen_category = category.strip() if category.strip() in CATEGORIES else "Other"
+            record = Expense(
+                date=day,
+                merchant=merchant.strip() or "Not specified",
+                category=chosen_category,
+                amount=round(float(total_amount), 2),
+                currency=(currency or "AMD").strip().upper(),
+                items_summary=(items_summary or "").strip(),
+                source="text",
+            )
+            try:
+                row_index = await sheets.add_expense(record)
+            except Exception as exc:
+                return f"Error writing to the spreadsheet: {exc}"
+            return (
+                f"OK: expense saved — {record.merchant}, {money(record.amount)} "
+                f"{record.currency}, category «{record.category}», "
+                f"{day.isoformat()} (row {row_index})."
+            )
+
+        return [get_recent_expenses, get_category_totals, add_expense]

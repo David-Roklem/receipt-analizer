@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Secrets (never commit!)
+.env
+credentials.json
+
+# Local files
+*.log
+.idea/
+.vscode/
+.ruff_cache
+*test.py

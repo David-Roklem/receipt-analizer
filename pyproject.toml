@@ -1,0 +1,50 @@
+[project]
+name = "receipt-analyzer"
+version = "0.1.0"
+description = "Telegram bot for expense tracking from receipt photos: OpenAI Vision (gpt-6-luna), LangChain/LangGraph and Google Sheets"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # Telegram Bot API (long polling: no static IP, domain or SSL needed)
+    "aiogram>=3.15,<4",
+    # Built-in async scheduler for the monthly report
+    "apscheduler>=3.10,<4",
+    # Google Sheets: gspread + google-auth (imported directly)
+    "gspread>=6.0,<7",
+    "google-auth>=2.29,<3",
+    # LangChain — only light modular packages, no heavy local ML dependencies
+    # (the coherent 1.x line: langgraph 1.2+ needs langchain-core >= 1.4)
+    "langchain-core>=1.4,<2",
+    "langchain-openai>=1,<2",
+    "langgraph>=1.2,<2",
+    # Receipt photo compression before sending to the vision model (token savings)
+    "pillow>=10.4,<12",
+    # Data and settings validation
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6,<3",
+    # IANA time zone database for zoneinfo (required on Windows)
+    "tzdata>=2024.2",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8",
+]
+
+[tool.uv]
+# This is an application, not a library: the package itself is not installed
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src"]
+
+[tool.ruff.lint.per-file-ignores]
+# scripts/selfcheck.py puts the project root on sys.path before importing src.*
+"scripts/selfcheck.py" = ["E402"]
