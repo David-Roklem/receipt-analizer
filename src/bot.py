@@ -37,6 +37,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 from .ai_engine import AIEngine
 from .config import Settings, get_settings
+from .logging_config import setup_logging
 from .monthly_report import generate_report_text
 from .schemas import Expense, money
 from .sheets import SheetsClient
@@ -350,23 +351,10 @@ def _build_scheduler(
     return scheduler
 
 
-def _setup_logging() -> None:
-    """Log to the console; on Windows force UTF-8 so emoji do not break the output."""
-    for stream in (sys.stdout, sys.stderr):
-        with suppress(Exception):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)-8s | %(name)-24s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-    for noisy in ("httpx", "apscheduler", "openai", "gspread", "google"):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
-
-
 async def main() -> None:
-    _setup_logging()
     settings = get_settings()
+    log_file = setup_logging(settings)
+    logger.info("Log file: %s (level=%s)", log_file, settings.LOG_LEVEL)
 
     bot = Bot(
         token=settings.TELEGRAM_BOT_TOKEN,

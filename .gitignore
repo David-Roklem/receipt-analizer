@@ -9,6 +9,7 @@ credentials.json
 
 # Local files
 *.log
+logs/
 .idea/
 .vscode/
 .ruff_cache

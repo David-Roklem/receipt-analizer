@@ -50,7 +50,9 @@ pydantic-settings · uv
 | `src/ai_engine.py` | LangChain/LangGraph: the vision chain, the ReAct agent, the digest |
 | `src/monthly_report.py` | collecting month statistics + the LLM digest |
 | `src/bot.py` | the aiogram 3 entry point + APScheduler |
+| `src/logging_config.py` | logging setup: stdout/stderr split + a rotating log file |
 | `scripts/selfcheck.py` | an offline project check without API keys |
+| `Dockerfile` / `docker-compose.yml` | server deployment: the bot container + Dozzle |
 
 ## Installation (Windows)
 
@@ -148,6 +150,12 @@ uv run python -m src.bot
 The console shows `Google Sheets connected` and
 `Bot started (long polling)`. Stop it with `Ctrl+C`.
 
+Everything is also written to `logs/bot.log`: INFO and below go to stdout,
+warnings and errors to stderr, and the file is rotated daily (and early if it
+grows past `LOG_MAX_BYTES`, default 10 MB), keeping the last
+`LOG_BACKUP_DAYS` files (default 14). The settings: `LOG_LEVEL`, `LOG_DIR`,
+`LOG_MAX_BYTES`, `LOG_BACKUP_DAYS` in `.env`.
+
 A quick check without keys or network (imports, schemas, the agent, image
 compression):
 
@@ -171,6 +179,37 @@ If a receipt is blurry or cut off, the bot honestly refuses
 ("Could not recognize…") and asks you to retake the photo or type the
 expense as text. Before that it retries at most once with the more accurate
 fallback model — never a retry loop, so the extra cost is bounded.
+
+## Deployment on a server (Docker + Dozzle)
+
+The repo ships everything for a one-command deployment: `Dockerfile` (the
+bot image) and `docker-compose.yml` (the bot + [Dozzle](https://dozzle.dev/),
+a lightweight web UI for container logs).
+
+1. Install Docker with the compose plugin on the server.
+2. Get the project there (`git clone` or scp): `src/`, `pyproject.toml`,
+   `uv.lock`, `Dockerfile`, `docker-compose.yml`.
+3. Put `.env` (from `.env.example`) and `credentials.json` next to
+   `docker-compose.yml`.
+4. Choose `DOZZLE_USERNAME` / `DOZZLE_PASSWORD` in `.env` — the login for
+   the log viewer.
+5. Create the logs folder yourself so it belongs to your user, not root:
+   `mkdir -p logs`.
+6. Build and start: `docker compose up -d --build`.
+
+**Dozzle** is then at `http://<server>:8080`: live log stream of the bot
+(stdout and stderr, errors highlighted), search, and the history of past
+lines. It reads them from the Docker log buffer — capped at 10 MB × 3 files
+per container (`logging:` in `docker-compose.yml`), so it shows recent
+history, while `./logs/bot.log` on the host keeps the full one.
+
+**Log files on the host**: the compose file mounts `./logs` into the
+container as `/app/logs` — the rotating file survives rebuilds and restarts.
+
+**Updating**: `git pull && docker compose up -d --build`.
+
+**Plain Docker logs**: `docker compose logs -f bot` (the same stream Dozzle
+shows).
 
 ## Changing the model or the provider
 
@@ -229,3 +268,5 @@ Experiment results on real receipts (Armenian text):
 | `Conflict: terminated by other getUpdates` | the bot is already running in another window — stop it |
 | The report arrives "not at 9 am" | set your time zone in `TIMEZONE` |
 | An iPhone sends a HEIC file | retake it as a normal photo (Pillow does not read HEIC) or convert it to JPEG |
+| In Docker the bot can't write `/app/logs` | the host `./logs` folder is owned by another uid: `sudo chown 1000:1000 logs` (the container runs as uid 1000) |
+| Dozzle asks for a password endlessly | check `DOZZLE_USERNAME`/`DOZZLE_PASSWORD` in `.env`, then `docker compose up -d` again |

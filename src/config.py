@@ -46,11 +46,34 @@ class Settings(BaseSettings):
     # --- ReAct agent ---
     AGENT_HISTORY_LIMIT: int = Field(default=20, ge=4, le=100)
 
+    # --- Logging (see src/logging_config.py) ---
+    # Log level for the root logger: DEBUG, INFO, WARNING, ERROR, CRITICAL
+    LOG_LEVEL: str = "INFO"
+    # Folder for log files: absolute, or relative to the project root
+    LOG_DIR: str = "logs"
+    # Rotate the current log file early when it grows past this size
+    # (0 disables the size cap). Default: 10 MB
+    LOG_MAX_BYTES: int = Field(default=10 * 1024 * 1024, ge=0)
+    # How many rotated files to keep (roughly days, without daily overflows)
+    LOG_BACKUP_DAYS: int = Field(default=14, ge=1)
+
     @field_validator("LLM_PROVIDER")
     @classmethod
     def _normalize_provider(cls, value: str) -> str:
         """Lowercase the provider name; an empty value means "openai"."""
         return value.strip().lower() or "openai"
+
+    @field_validator("LOG_LEVEL")
+    @classmethod
+    def _normalize_log_level(cls, value: str) -> str:
+        """Uppercase the level name; only the standard levels are allowed."""
+        level = value.strip().upper()
+        if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError(
+                "LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL — "
+                f"got {value!r}"
+            )
+        return level
 
     @field_validator("ALLOWED_USER_IDS", mode="before")
     @classmethod
@@ -76,6 +99,12 @@ class Settings(BaseSettings):
     def google_credentials_file(self) -> Path:
         """Path to the service account JSON key (absolute or relative to the project root)."""
         path = Path(self.GOOGLE_CREDENTIALS_PATH)
+        return path if path.is_absolute() else BASE_DIR / path
+
+    @property
+    def log_dir(self) -> Path:
+        """Folder for log files (absolute or relative to the project root)."""
+        path = Path(self.LOG_DIR)
         return path if path.is_absolute() else BASE_DIR / path
 
 

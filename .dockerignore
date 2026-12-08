@@ -1,0 +1,19 @@
+# Nothing of this is needed inside the image
+.git
+.gitignore
+.venv
+.env
+.env.example
+.vscode
+.idea
+.ruff_cache
+__pycache__
+*.pyc
+logs
+credentials.json
+test.py
+scripts
+README.md
+docker-compose.yml
+Dockerfile
+.dockerignore
