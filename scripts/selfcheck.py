@@ -13,7 +13,7 @@ import warnings
 from contextlib import suppress
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -45,7 +45,13 @@ from src.sheets import SheetsClient
 
 
 class EchoModel(BaseChatModel):
-    """A fake model: it always answers "ok" (a graph test without any network)."""
+    """A fake model: it always answers "ok" (a graph test without any network).
+
+    Records every batch of messages it receives, so tests can assert what
+    the model actually sees (the system prompt AND the user question).
+    """
+
+    received: ClassVar[list[list[Any]]] = []
 
     @property
     def _llm_type(self) -> str:
@@ -61,6 +67,7 @@ class EchoModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
+        EchoModel.received.append(list(messages))
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
 
 
@@ -270,8 +277,10 @@ def check_engine_construction() -> None:
 async def check_agent_graph() -> None:
     """The agent graph (a mirror of the AIEngine settings) with a fake model."""
 
-    def prompt(state: dict[str, Any]) -> list[SystemMessage]:
-        return [SystemMessage(content="system")]
+    def prompt(state: dict[str, Any]) -> list[Any]:
+        # The create_react_agent contract: a callable prompt returns the FULL
+        # message list sent to the model (system + conversation).
+        return [SystemMessage(content="system")] + list(state.get("messages", []))
 
     def trim_history(state: dict[str, Any]) -> dict[str, Any]:
         messages = state.get("messages", [])
@@ -290,6 +299,14 @@ async def check_agent_graph() -> None:
     config = {"configurable": {"thread_id": "selfcheck"}}
     first = await agent.ainvoke({"messages": [HumanMessage(content="hi")]}, config=config)
     assert first["messages"][-1].content == "ok"
+    seen = EchoModel.received[-1]
+    assert any(isinstance(m, SystemMessage) for m in seen), (
+        "the model must receive the system prompt"
+    )
+    assert any(isinstance(m, HumanMessage) and m.content == "hi" for m in seen), (
+        "the model must receive the user question: a callable prompt that returns "
+        "only the system message hides every question from the model"
+    )
     second = await agent.ainvoke(
         {"messages": [HumanMessage(content="one more question")]}, config=config
     )

@@ -23,7 +23,13 @@ import logging
 import warnings
 from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    RemoveMessage,
+    SystemMessage,
+)
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableLambda
@@ -116,9 +122,17 @@ or technical details.
 """
 
 
-def _agent_system_prompt(state: dict[str, Any]) -> list[SystemMessage]:
-    """Dynamic system prompt: the date is filled in on every request."""
-    return [SystemMessage(content=AGENT_SYSTEM_PROMPT.format(today=dt.date.today().isoformat()))]
+def _agent_system_prompt(state: dict[str, Any]) -> list[BaseMessage]:
+    """Dynamic system prompt: the date is filled in on every request.
+
+    The create_react_agent contract for a callable prompt: the returned list
+    is the COMPLETE input sent to the model, so the state messages (the
+    conversation the model must answer) must be appended after the system
+    message — returning the system message alone silently hides every user
+    question from the model.
+    """
+    system = SystemMessage(content=AGENT_SYSTEM_PROMPT.format(today=dt.date.today().isoformat()))
+    return [system] + list(state.get("messages", []))
 
 
 def compress_receipt_image(raw: bytes) -> bytes:
