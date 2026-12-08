@@ -54,6 +54,12 @@ jobs:
           set -euo pipefail
           cd "$HOME/receipt-analizer"
           git pull --ff-only
+          # Pre-create the logs dir as this user: when Docker has to create a
+          # missing bind-mount source itself, it does so as root — and the
+          # container (uid 1000) then cannot write into it (PermissionError).
+          # If the dir is already root-owned from an earlier run, fix it once:
+          #   sudo chown 1000:1000 logs
+          mkdir -p logs
           docker compose up -d --build
 
       - name: Wait for the bot to start
