@@ -192,13 +192,16 @@ a lightweight web UI for container logs).
    `uv.lock`, `Dockerfile`, `docker-compose.yml`.
 3. Put `.env` (from `.env.example`) and `credentials.json` next to
    `docker-compose.yml`.
-4. Choose `DOZZLE_USERNAME` / `DOZZLE_PASSWORD` in `.env` — the login for
-   the log viewer.
-5. Create the logs folder yourself so it belongs to your user, not root:
+4. Create the logs folder yourself so it belongs to your user, not root:
    `mkdir -p logs`.
-6. Build and start: `docker compose up -d --build`.
+5. Build and start: `docker compose up -d --build`.
+6. Open `http://<server>:8080` once and complete Dozzle's first-run
+   wizard: create your account (user + password). It is stored in the
+   `dozzle_data` volume and survives restarts and updates — current
+   Dozzle versions have no env-var auth, only this wizard.
 
-**Dozzle** is then at `http://<server>:8080`: live log stream of the bot
+**Dozzle** is then at `http://<server>:8080` (login from step 6): live log
+stream of the bot
 (stdout and stderr, errors highlighted), search, and the history of past
 lines. It reads them from the Docker log buffer — capped at 10 MB × 3 files
 per container (`logging:` in `docker-compose.yml`), so it shows recent
@@ -313,7 +316,8 @@ Experiment results on real receipts (Armenian text):
 | The report arrives "not at 9 am" | set your time zone in `TIMEZONE` |
 | An iPhone sends a HEIC file | retake it as a normal photo (Pillow does not read HEIC) or convert it to JPEG |
 | In Docker the bot can't write `/app/logs` | the host `./logs` folder is owned by another uid: `sudo chown 1000:1000 logs` (the container runs as uid 1000) |
-| Dozzle asks for a password endlessly | check `DOZZLE_USERNAME`/`DOZZLE_PASSWORD` in `.env`, then `docker compose up -d` again |
+| Dozzle shows a compose snippet and waits | that's the first-run wizard: `/data` is not on a volume — the current `docker-compose.yml` already mounts `dozzle_data:/data`, so update the checkout and `docker compose up -d`, then complete the wizard in the browser |
+| The Dozzle login is gone after an update | the `dozzle_data` volume must stay in `docker-compose.yml` — the account lives in `/data/users.yml` |
 | CI/CD: the deploy job is stuck on "Queued" | the runner on the server is offline: `systemctl status actions.runner.*`, then `sudo ./svc.sh start` (or set the runner up — see README) |
 | CI/CD: deploy is red — "did not report 'Bot started'" | the last 40 bot log lines are in the job log itself (and in Dozzle); usually `.env`, `credentials.json` or the network on the server |
 | `git pull` on the server rejects local changes | something edited the clone: `git status` in `~/receipt-analizer`, stash or discard, then rerun the job |

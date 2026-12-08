@@ -4,9 +4,10 @@
 #   1. Put .env and credentials.json next to this file
 #   2. mkdir -p logs            (so the folder belongs to you, not root)
 #   3. docker compose up -d --build
+#   4. Open http://<server>:8080 once and complete Dozzle's first-run
+#      wizard: create the login. It is stored in the dozzle_data volume.
 #
-# Dozzle is then at http://<server>:8080 (auth: DOZZLE_USERNAME/DOZZLE_PASSWORD
-# from .env). It shows the bot's stdout/stderr live and searches the history.
+# Dozzle shows the bot's stdout/stderr live and searches the history.
 
 name: receipt-analyzer
 
@@ -38,16 +39,18 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"
-    environment:
-      # Basic auth; keep the values in .env (a bcrypt hash works for the
-      # password too: DOZZLE_PASSWORD file/hash, see Dozzle docs)
-      DOZZLE_USERNAME: ${DOZZLE_USERNAME:?Set DOZZLE_USERNAME in .env}
-      DOZZLE_PASSWORD: ${DOZZLE_PASSWORD:?Set DOZZLE_PASSWORD in .env}
     volumes:
       # Dozzle only reads the Docker API (container list + log streams)
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Users and settings (users.yml). Current Dozzle versions have no
+      # env-var auth: the first-run wizard creates the login and stores it
+      # here. Without this volume the wizard refuses to proceed.
+      - dozzle_data:/data
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  dozzle_data:
