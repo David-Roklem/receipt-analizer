@@ -66,6 +66,12 @@ UNRECOGNIZED_TEMPLATE = (
     "and I'll add it manually."
 )
 
+DENIED_TEMPLATE = (
+    "🚫 Unfortunately you're not allowed to use this bot. Contact '@DavidVar12' "
+    "for more info, also see the GitHub for the repo "
+    "(https://github.com/David-Roklem/receipt-analizer)"
+)
+
 
 class WhitelistMiddleware(BaseMiddleware):
     """Let through to the handlers only the users from ALLOWED_USER_IDS."""
@@ -83,8 +89,19 @@ class WhitelistMiddleware(BaseMiddleware):
         user: User | None = data.get("event_from_user")
         if user is not None and user.id not in self._allowed_ids:
             logger.warning("Rejected a request from an unknown user %s", user.id)
+            await self._notify_denied(event)
             return None
         return await handler(event, data)
+
+    async def _notify_denied(self, event: TelegramObject) -> None:
+        """Best effort: explain to a stranger why the bot ignores them."""
+        try:
+            if isinstance(event, Message):
+                await event.answer(DENIED_TEMPLATE)
+            elif isinstance(event, CallbackQuery):
+                await event.answer(DENIED_TEMPLATE, show_alert=True)
+        except Exception:  # noqa: BLE001 - a denied user must not crash polling
+            logger.debug("Could not deliver the access-denied notice", exc_info=True)
 
 
 # ---------------------------------------------------------------- handlers ---
