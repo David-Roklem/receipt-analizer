@@ -53,6 +53,7 @@ pydantic-settings · uv
 | `src/logging_config.py` | logging setup: stdout/stderr split + a rotating log file |
 | `scripts/selfcheck.py` | an offline project check without API keys |
 | `Dockerfile` / `docker-compose.yml` | server deployment: the bot container + Dozzle |
+| `.github/workflows/ci-cd.yml` | CI/CD: checks + deploy to the server on every push to `main` |
 
 ## Installation (Windows)
 
@@ -206,10 +207,53 @@ history, while `./logs/bot.log` on the host keeps the full one.
 **Log files on the host**: the compose file mounts `./logs` into the
 container as `/app/logs` — the rotating file survives rebuilds and restarts.
 
-**Updating**: `git pull && docker compose up -d --build`.
+**Updating**: push to `main` — CI/CD deploys automatically (see the
+"CI/CD" section below). Manually: `git pull && docker compose up -d --build`.
 
 **Plain Docker logs**: `docker compose logs -f bot` (the same stream Dozzle
 shows).
+
+### CI/CD: deploy by pushing to main
+
+`.github/workflows/ci-cd.yml` turns every push to `main` into a checked
+release:
+
+1. **ci job** (on a GitHub virtual machine): `uv sync --frozen` → `ruff` →
+   `scripts/selfcheck.py` (offline by design: no keys, no `.env`, no
+   network). A red check stops the pipeline — the server is not touched.
+2. **deploy job** (on the server itself): `git pull --ff-only` →
+   `docker compose up -d --build`, then the job waits for `Bot started` in
+   the bot logs and goes red if the bot did not come up.
+
+The deploy job runs on a **self-hosted runner** — a small agent service
+living on the same VPS. It polls GitHub over an outgoing connection (no
+open ports, no secrets in GitHub) and executes the deploy job right on the
+server.
+
+One-time setup (after the manual deployment above works):
+
+1. In GitHub: *Settings → Actions → Runners → New self-hosted runner*,
+   Linux x64. The dialog gives exact copy-paste commands (download,
+   `config.sh --url … --token …`) — run them on the server in
+   `~/actions-runner`.
+2. Install the runner as a boot service: `sudo ./svc.sh install && sudo
+   ./svc.sh start` (also in `~/actions-runner`).
+3. Let the runner's user use Docker: `sudo usermod -aG docker $USER`, then
+   restart the runner service so it picks up the group.
+4. Push something to `main` and watch the **Actions** tab: `ci` runs on
+   GitHub, then `deploy` runs on the server.
+
+Notes:
+
+- The deployment clone is expected at `~/receipt-analizer` — the path is
+  written in the workflow file, edit it there if you clone elsewhere.
+- Until the runner is installed, the `deploy` job sits in "Queued".
+- Manual deploy without pushing: the Actions tab → *Run workflow*.
+- A private repo needs the server's `git pull` to authenticate — an SSH
+  deploy key or a token in the remote URL.
+- Security: the runner executes workflow code on the server. For a public
+  repo keep GitHub's default protection (fork PRs require approval before
+  any workflow runs), or make the repo private.
 
 ## Changing the model or the provider
 
@@ -270,3 +314,6 @@ Experiment results on real receipts (Armenian text):
 | An iPhone sends a HEIC file | retake it as a normal photo (Pillow does not read HEIC) or convert it to JPEG |
 | In Docker the bot can't write `/app/logs` | the host `./logs` folder is owned by another uid: `sudo chown 1000:1000 logs` (the container runs as uid 1000) |
 | Dozzle asks for a password endlessly | check `DOZZLE_USERNAME`/`DOZZLE_PASSWORD` in `.env`, then `docker compose up -d` again |
+| CI/CD: the deploy job is stuck on "Queued" | the runner on the server is offline: `systemctl status actions.runner.*`, then `sudo ./svc.sh start` (or set the runner up — see README) |
+| CI/CD: deploy is red — "did not report 'Bot started'" | the last 40 bot log lines are in the job log itself (and in Dozzle); usually `.env`, `credentials.json` or the network on the server |
+| `git pull` on the server rejects local changes | something edited the clone: `git status` in `~/receipt-analizer`, stash or discard, then rerun the job |

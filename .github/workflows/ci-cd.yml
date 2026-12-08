@@ -1,0 +1,73 @@
+# CI/CD: every push to main is checked (lint + offline selfcheck), and if
+# green — deployed to the server by the self-hosted runner (the VPS itself).
+#
+# The runner setup is described in README.md ("CI/CD: deploy by pushing").
+# Until the runner is installed, the deploy job simply waits in "Queued".
+
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # a manual run from the Actions tab
+
+# A newer push supersedes the older pipeline run
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Lint + offline selfcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install the dependencies (strictly from uv.lock)
+        run: uv sync --frozen
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      # scripts/selfcheck.py is offline by design: no keys, no .env, no network
+      - name: Offline selfcheck
+        run: uv run python scripts/selfcheck.py
+
+  deploy:
+    name: Deploy on the server
+    needs: ci # only a green CI reaches the server
+    runs-on: self-hosted # the runner agent lives on the VPS itself
+    timeout-minutes: 10
+    steps:
+      # The deployment clone is expected at ~/receipt-analizer — edit the
+      # path here if the server clone lives elsewhere.
+      - name: Pull the code and rebuild the containers
+        run: |
+          set -euo pipefail
+          cd "$HOME/receipt-analizer"
+          git pull --ff-only
+          docker compose up -d --build
+
+      - name: Wait for the bot to start
+        run: |
+          set -euo pipefail
+          cd "$HOME/receipt-analizer"
+          for _ in $(seq 1 12); do
+            if docker logs receipt-bot 2>&1 | grep -q "Bot started"; then
+              echo "Bot is up and polling."
+              docker compose ps
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The bot did not report 'Bot started' within 60 s"
+          docker logs --tail 40 receipt-bot 2>&1 || true
+          exit 1
