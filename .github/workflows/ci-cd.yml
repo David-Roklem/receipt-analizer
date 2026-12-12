@@ -29,6 +29,9 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
         with:
+          # Pinned to match the uv in the Dockerfile (and the local one that
+          # writes uv.lock): upgrade deliberately, not as a surprise.
+          version: "0.13.10"
           enable-cache: true
 
       - name: Install the dependencies (strictly from uv.lock)
