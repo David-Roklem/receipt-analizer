@@ -135,13 +135,14 @@ def check_schemas() -> None:
         "AMD",
         "",
         "photo",
+        "",
     ]
     parsed = Expense.from_row(
-        ["05.03.2025", "Coffee shop", "Cafes and restaurants", "2500", "AMD", "latte", "photo"]
+        ["05.03.2025", "Coffee shop", "Cafes and restaurants", "2500", "AMD", "latte", "photo", ""]
     )
     assert parsed is not None
     assert parsed.amount == 2500.0 and parsed.date == date(2025, 3, 5)
-    assert Expense.from_row(["", "", "", "", "", "", ""]) is None
+    assert Expense.from_row(["", "", "", "", "", "", "", ""]) is None
     print("✓ Pydantic schemas (receipt, expense, guard against empty totals)")
 
 
