@@ -382,7 +382,8 @@ def _format_duplicate_card(record: Expense, duplicates: list[Expense]) -> str:
         "Already in the spreadsheet:",
     ]
     for existing in duplicates[:5]:
-        place = f"{existing.worksheet or '?'} · row #{existing.row_index}" if existing.row_index else ""
+        place = (f"{existing.worksheet or '?'} · row #{existing.row_index}"
+                 if existing.row_index else "")
         lines.append(
             f"• 🏪 {html.escape(existing.merchant)} · 📅 {existing.date.isoformat()} · "
             f"💰 {html.escape(money(existing.amount) + ' ' + existing.currency)}"

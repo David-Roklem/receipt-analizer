@@ -182,9 +182,7 @@ class SheetsClient:
         merchant = record.merchant.strip().casefold()
         matches: list[Expense] = []
         for existing in window:
-            if record.receipt_id and existing.receipt_id == record.receipt_id:
-                matches.append(existing)
-            elif (
+            if record.receipt_id and existing.receipt_id == record.receipt_id or (
                 existing.merchant.strip().casefold() == merchant
                 and existing.currency == record.currency
                 and abs(existing.amount - record.amount) < 0.01
