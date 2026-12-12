@@ -23,6 +23,13 @@ COPY src/ src/
 
 # Non-root user; uid 1000 matches the typical server user that owns ./logs
 RUN useradd --uid 1000 --system --no-create-home appuser
+
+# A writable fallback for /app/logs inside the image: if the container is ever
+# started without the ./logs bind mount (a bare `docker run`, an older compose
+# file), the bot still has a directory to write its log file into instead of
+# a missing /app/logs. With the bind mount active this copy is just shadowed.
+RUN mkdir -p /app/logs && chown 1000:1000 /app/logs
+
 USER appuser
 
 # LOG_DIR=logs resolves to /app/logs (bind-mounted in docker-compose.yml);

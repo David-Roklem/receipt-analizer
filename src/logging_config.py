@@ -61,6 +61,40 @@ class DailySizeRotatingFileHandler(TimedRotatingFileHandler):
         )
         # 0 disables the size cap (rotate by day only).
         self.max_bytes = max_bytes
+        # Set after the first OSError: the "file logging unavailable" warning
+        # must be printed once, not on every record (see handleError).
+        self._file_logging_warned = False
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        """Environmental failures get ONE warning; real bugs keep the traceback.
+
+        The stock ``handleError`` prints a full traceback — and the logging
+        machinery calls it on every subsequent record, so an unwritable log
+        directory (a Docker bind mount whose source was deleted from the host,
+        wrong ownership, a full disk) spams a traceback per log line while the
+        bot keeps running on its console handlers. An OSError is not a bug
+        worth re-reporting: file logging bows out with a single message on
+        stderr (visible in ``docker logs`` / Dozzle) and stays silent after.
+        Anything that is not an OSError keeps the stock behavior.
+        """
+        exc = sys.exc_info()[1]
+        if not isinstance(exc, OSError):
+            super().handleError(record)
+            return
+        if not self._file_logging_warned:
+            self._file_logging_warned = True
+            with suppress(Exception):
+                if self.stream:
+                    self.stream.close()
+                    self.stream = None
+            print(
+                f"⚠️  File logging unavailable: {self.baseFilename} "
+                f"({exc.strerror or exc}). Console logging (Docker/Dozzle) "
+                "continues; check the logs/ mount and restart the container "
+                "to restore the log file.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def shouldRollover(self, record: logging.LogRecord) -> bool:
         """Rollover when the day is over or the file has grown past max_bytes."""
@@ -102,7 +136,11 @@ class DailySizeRotatingFileHandler(TimedRotatingFileHandler):
                 index += 1
             target = f"{target}.{index}"
 
-        self.rotate(self.baseFilename, target)
+        # The source may be gone (bot.log deleted from the host while the
+        # bot was running): nothing to rotate, the next emit recreates it.
+        # Other rename errors still surface via handleError.
+        with suppress(FileNotFoundError):
+            self.rotate(self.baseFilename, target)
         if self.backupCount > 0:
             for file in self.getFilesToDelete():
                 with suppress(OSError):  # already gone — not worth crashing the logger

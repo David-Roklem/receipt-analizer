@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
+import shutil
 import sys
+import tempfile
 import warnings
-from contextlib import suppress
+from contextlib import redirect_stderr, suppress
 from datetime import date
 from pathlib import Path
 from typing import Any, ClassVar
@@ -32,6 +35,7 @@ import src.bot  # noqa: F401  (checks that the whole bot module imports)
 from src.ai_engine import AIEngine, compress_receipt_image, is_weak_extraction
 from src.config import Settings
 from src.llm import ProviderNotAvailableError, create_chat_model
+from src.logging_config import DailySizeRotatingFileHandler
 from src.monthly_report import build_summary
 from src.schemas import (
     Expense,
@@ -228,6 +232,60 @@ def check_image_compression() -> None:
     print("✓ receipt photo compression (1024px, JPEG-80)")
 
 
+def check_logging_degradation() -> None:
+    """The log file handler must fail softly, not spam a traceback per record.
+
+    Two server realities: the log directory can disappear (a Docker bind mount
+    whose source was deleted from the host) and the log file itself can be
+    deleted while the bot is running. A traceback on every log line is the
+    wrong answer to either.
+    """
+    record = logging.LogRecord(
+        "selfcheck", logging.INFO, __file__, 1, "hello", None, None
+    )
+
+    # A missing directory: exactly the FileNotFoundError from the server logs.
+    gone_dir = Path(tempfile.mkdtemp(prefix="selfcheck-logging-"))
+    missing = DailySizeRotatingFileHandler(
+        gone_dir / "no" / "such" / "bot.log", max_bytes=1024, backup_count=3
+    )
+    stderr = io.StringIO()
+    with redirect_stderr(stderr):
+        missing.emit(record)  # OSError → ONE warning …
+        missing.emit(record)  # … and silence for the records that follow
+        missing.emit(record)
+    output = stderr.getvalue()
+    assert "File logging unavailable" in output
+    assert output.count("File logging unavailable") == 1
+    assert "Traceback" not in output
+
+    # The log file deleted from the host: rotation skips the rename, the next
+    # record recreates the file — no crash, no disabled file logging.
+    work_dir = Path(tempfile.mkdtemp(prefix="selfcheck-logging-"))
+    log_file = work_dir / "bot.log"
+    log_file.write_text("day one\n", encoding="utf-8")
+    rotating = DailySizeRotatingFileHandler(log_file, max_bytes=1024, backup_count=3)
+    rotating.emit(record)  # opens the stream and writes
+    # Close the stream before deleting the file: doRollover closes it before
+    # rotating anyway, and Windows refuses to unlink a file that is open.
+    assert rotating.stream is not None
+    rotating.stream.close()
+    rotating.stream = None
+    log_file.unlink()
+    stderr = io.StringIO()
+    with redirect_stderr(stderr):
+        rotating.doRollover()  # rename of a missing source: skipped
+        rotating.emit(record)  # bot.log is back and keeps growing
+    assert log_file.exists()
+    assert "File logging unavailable" not in stderr.getvalue()
+
+    missing.close()
+    rotating.close()
+    shutil.rmtree(gone_dir, ignore_errors=True)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    print("✓ logging: missing dir → one warning; deleted file → rotation survives")
+
+
 def check_llm_factory() -> None:
     """The factory: openai builds offline, future providers fail clearly."""
     settings = Settings(
@@ -331,6 +389,7 @@ async def main() -> None:
     check_weak_extraction()
     check_report_aggregation()
     check_image_compression()
+    check_logging_degradation()
     check_llm_factory()
     check_engine_construction()
     await check_agent_graph()
