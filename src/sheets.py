@@ -20,7 +20,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import TypeVar
 
@@ -44,6 +44,7 @@ HEADERS: tuple[str, ...] = (
     "Currency",
     "Items",
     "Source",
+    "ReceiptID",
 )
 
 # Month tab titles: 'December 2026'. Hardcoded English names — strftime('%B')
@@ -164,6 +165,33 @@ class SheetsClient:
         await self._run(_delete)
         logger.info("Deleted row %s from tab %r", row_index, worksheet_title)
 
+    async def find_duplicates(
+        self, record: Expense, *, days: int = 3
+    ) -> list[Expense]:
+        """Existing journal records that may be the same receipt as `record`.
+
+        Two signals, either one is a match:
+        - the same Telegram file_unique_id (the very same photo resent),
+        - the same merchant + amount + currency with the date within +/-`days`
+          (a re-photographed receipt; the window absorbs OCR date errors
+          and month-tab boundaries).
+        """
+        start = record.date - timedelta(days=days)
+        end = record.date + timedelta(days=days)
+        window = await self.get_expenses(start=start, end=end)
+        merchant = record.merchant.strip().casefold()
+        matches: list[Expense] = []
+        for existing in window:
+            if record.receipt_id and existing.receipt_id == record.receipt_id:
+                matches.append(existing)
+            elif (
+                existing.merchant.strip().casefold() == merchant
+                and existing.currency == record.currency
+                and abs(existing.amount - record.amount) < 0.01
+            ):
+                matches.append(existing)
+        return matches
+
     async def get_expenses(
         self,
         *,
@@ -249,9 +277,13 @@ class SheetsClient:
         return worksheet
 
     def _sync_ensure_headers(self, worksheet: Worksheet) -> None:
-        """Create the header row if the tab is empty and freeze it."""
-        first_row = worksheet.get_values("A1:G1")
+        """Create the header row if the tab is empty, and add the ReceiptID
+        header to old tabs that were created before the column existed."""
+        first_row = worksheet.get_values("A1:H1")
         if first_row and any(str(cell).strip() for cell in first_row[0]):
+            if len(first_row[0]) < 8 or not str(first_row[0][7]).strip():
+                worksheet.update_cell(1, 8, HEADERS[-1])
+                logger.info("Added the %r column header to tab %r", HEADERS[-1], worksheet.title)
             return
         worksheet.append_rows([list(HEADERS)], value_input_option=ValueInputOption.raw)
         logger.info("Created the header row in tab %r: %s", worksheet.title, " | ".join(HEADERS))

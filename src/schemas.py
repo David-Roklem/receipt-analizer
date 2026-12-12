@@ -179,9 +179,13 @@ class Expense(BaseModel):
     currency: str
     items_summary: str = ""
     source: str = "photo"
+    # Telegram file_unique_id: the same photo always yields the same value.
+    # Empty for text-entered expenses and for rows saved before this column existed.
+    receipt_id: str = ""
 
     def as_row(self) -> list[object]:
-        """A row for append_rows: Date, Merchant, Category, Amount, Currency, Items, Source."""
+        """A row for append_rows:
+        Date, Merchant, Category, Amount, Currency, Items, Source, ReceiptID."""
         return [
             self.date.isoformat(),
             self.merchant,
@@ -190,6 +194,7 @@ class Expense(BaseModel):
             self.currency,
             self.items_summary,
             self.source,
+            self.receipt_id,
         ]
 
     def as_dict(self) -> dict[str, object]:
@@ -212,8 +217,8 @@ class Expense(BaseModel):
         cells = ["" if cell is None else str(cell).strip() for cell in row]
         if not any(cells):
             return None
-        if len(cells) < 7:
-            cells += [""] * (7 - len(cells))
+        if len(cells) < 8:
+            cells += [""] * (8 - len(cells))
         day = normalize_date(cells[0])
         amount = parse_float(cells[3])
         if day is None or amount is None:
@@ -229,6 +234,7 @@ class Expense(BaseModel):
             currency=(cells[4] or "AMD").upper(),
             items_summary=cells[5],
             source=cells[6] or "photo",
+            receipt_id=cells[7].strip(),
         )
 
 

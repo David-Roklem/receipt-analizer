@@ -17,6 +17,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import date
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -138,7 +139,12 @@ async def handle_photo(message: Message, bot: Bot, engine: AIEngine, sheets: She
     if photo is None:
         return
     await _process_receipt(
-        message=message, bot=bot, engine=engine, sheets=sheets, file_id=photo.file_id
+        message=message,
+        bot=bot,
+        engine=engine,
+        sheets=sheets,
+        file_id=photo.file_id,
+        file_unique_id=photo.file_unique_id,
     )
 
 
@@ -151,7 +157,12 @@ async def handle_document(
         await message.answer("⚠️ The file is too large (the limit is 20 MB). Send a smaller photo.")
         return
     await _process_receipt(
-        message=message, bot=bot, engine=engine, sheets=sheets, file_id=document.file_id
+        message=message,
+        bot=bot,
+        engine=engine,
+        sheets=sheets,
+        file_id=document.file_id,
+        file_unique_id=document.file_unique_id,
     )
 
 
@@ -198,6 +209,68 @@ async def handle_delete(callback: CallbackQuery, sheets: SheetsClient) -> None:
     await callback.answer("Record deleted ✅")
 
 
+# Expenses that matched an existing record and are waiting for the user's
+# decision. Callback data is limited to 64 bytes, so the full Expense cannot
+# travel inside the button — it is parked here under a short random key.
+_pending_duplicates: dict[str, Expense] = {}
+
+
+def _park_duplicate(record: Expense) -> str:
+    """Store a record awaiting the "save anyway / cancel" decision; return its key."""
+    key = uuid4().hex[:16]
+    _pending_duplicates[key] = record
+    # Don't grow forever if the user ignores the prompts: drop the oldest entries.
+    while len(_pending_duplicates) > 100:
+        _pending_duplicates.pop(next(iter(_pending_duplicates)))
+    return key
+
+
+@router.callback_query(F.data.startswith("dup:"))
+async def handle_duplicate_decision(callback: CallbackQuery, sheets: SheetsClient) -> None:
+    """The "Save anyway / Cancel" buttons on the possible-duplicate prompt."""
+    # Callback data: 'dup:<key>:save' or 'dup:<key>:cancel'.
+    raw = (callback.data or "").removeprefix("dup:")
+    key, separator, action = raw.rpartition(":")
+    record = _pending_duplicates.pop(key, None) if separator else None
+    message = callback.message
+    if record is None:
+        await callback.answer("This prompt is stale, please resend the receipt", show_alert=True)
+        if isinstance(message, Message):
+            with suppress(Exception):
+                await message.edit_text("⏭ The duplicate prompt expired.")
+        return
+
+    if action == "cancel":
+        if isinstance(message, Message):
+            with suppress(Exception):
+                await message.edit_text("🚫 Duplicate skipped — nothing was saved.")
+        await callback.answer("Skipped")
+        return
+
+    try:
+        tab, row_index = await sheets.add_expense(record)
+    except Exception as exc:
+        logger.exception("Failed to save the duplicate-approved expense")
+        await callback.answer(f"Could not save: {str(exc)[:160]}", show_alert=True)
+        return
+    if isinstance(message, Message):
+        keyboard = None
+        if row_index >= 2:
+            keyboard = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🗑 Delete record", callback_data=f"del:{tab}:{row_index}"
+                        )
+                    ]
+                ]
+            )
+        await _safe_edit(
+            message, _format_expense_card(record, tab, row_index), reply_markup=keyboard
+        )
+    await callback.answer("Saved ✅")
+
+
 # ---------------------------------------------------------------- helpers ---
 
 
@@ -208,6 +281,7 @@ async def _process_receipt(
     engine: AIEngine,
     sheets: SheetsClient,
     file_id: str,
+    file_unique_id: str = "",
 ) -> None:
     """The full flow: download -> compress -> recognize -> save -> confirmation card."""
     status = await message.answer("🔍 Analyzing the receipt…")
@@ -237,7 +311,34 @@ async def _process_receipt(
         currency=extraction.currency.upper(),
         items_summary=extraction.items_summary or "",
         source="photo",
+        receipt_id=file_unique_id,
     )
+
+    try:
+        duplicates = await sheets.find_duplicates(record)
+    except Exception:
+        logger.exception("Duplicate check failed; saving without it")
+        duplicates = []
+    if duplicates:
+        key = _park_duplicate(record)
+        await _safe_edit(
+            status,
+            _format_duplicate_card(record, duplicates),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✅ Save anyway", callback_data=f"dup:{key}:save"
+                        ),
+                        InlineKeyboardButton(
+                            text="🚫 Skip duplicate", callback_data=f"dup:{key}:cancel"
+                        ),
+                    ]
+                ]
+            ),
+        )
+        return
+
     try:
         tab, row_index = await sheets.add_expense(record)
     except Exception:
@@ -267,6 +368,29 @@ async def _typing(bot: Bot, message: Message) -> None:
     """Show the "typing..." status — not critical, errors are suppressed."""
     with suppress(Exception):
         await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+
+
+def _format_duplicate_card(record: Expense, duplicates: list[Expense]) -> str:
+    """The possible-duplicate prompt (HTML); lists the matching records found."""
+    lines = [
+        "🤔 <b>This receipt looks like a duplicate</b>",
+        "",
+        "The new receipt:",
+        f"🏪 {html.escape(record.merchant)} · 📅 {record.date.isoformat()} · "
+        f"💰 {html.escape(money(record.amount) + ' ' + record.currency)}",
+        "",
+        "Already in the spreadsheet:",
+    ]
+    for existing in duplicates[:5]:
+        place = f"{existing.worksheet or '?'} · row #{existing.row_index}" if existing.row_index else ""
+        lines.append(
+            f"• 🏪 {html.escape(existing.merchant)} · 📅 {existing.date.isoformat()} · "
+            f"💰 {html.escape(money(existing.amount) + ' ' + existing.currency)}"
+            + (f" · 📄 {html.escape(place)}" if place else "")
+        )
+    lines.append("")
+    lines.append("Same receipt sent twice? Skip it. A legit repeated purchase? Save it anyway.")
+    return "\n".join(lines)
 
 
 def _format_expense_card(record: Expense, tab: str, row_index: int) -> str:
