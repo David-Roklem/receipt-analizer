@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 from functools import lru_cache
 from pathlib import Path
 
@@ -82,8 +83,26 @@ class Settings(BaseSettings):
     @field_validator("LLM_PROVIDER")
     @classmethod
     def _normalize_provider(cls, value: str) -> str:
-        """Lowercase the provider name; an empty value means "openai"."""
-        return value.strip().lower() or "openai"
+        """Validate the provider name at load time, with a typo suggestion.
+
+        The factory in src/llm.py would fail later anyway, but a typo here
+        (say, 'deepseekkk') used to look like ".env is not being read at all"
+        — now it fails immediately at Settings() with the closest known name.
+        """
+        provider = value.strip().lower()
+        known = ("openai", "deepseek", "anthropic", "gemini")
+        if not provider:
+            raise ValueError(
+                "LLM_PROVIDER is empty — set it to openai or deepseek, "
+                "or remove the line to use the default"
+            )
+        if provider not in known:
+            matches = difflib.get_close_matches(provider, known, n=1)
+            hint = f" Did you mean {matches[0]!r}?" if matches else ""
+            raise ValueError(
+                f"LLM_PROVIDER must be one of {', '.join(known)} — got {value!r}.{hint}"
+            )
+        return provider
 
     @field_validator("LOG_LEVEL")
     @classmethod

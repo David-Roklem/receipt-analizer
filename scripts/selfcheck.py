@@ -30,6 +30,7 @@ from langchain_core.runnables import RunnableLambda
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.prebuilt import create_react_agent
 from PIL import Image
+from pydantic import ValidationError
 
 import src.bot  # noqa: F401  (checks that the whole bot module imports)
 from src.ai_engine import AIEngine, compress_receipt_image, is_weak_extraction
@@ -289,15 +290,35 @@ def check_logging_degradation() -> None:
 
 def check_llm_factory() -> None:
     """The factory: openai and deepseek build offline, others fail clearly."""
+    # _env_file=None: the check must not depend on (or leak) the developer's
+    # real .env — e.g. a real DEEPSEEK_API_KEY would silently satisfy the
+    # "provider without its key" assertions below.
     settings = Settings(
+        _env_file=None,
         TELEGRAM_BOT_TOKEN="x" * 30,
         ALLOWED_USER_IDS={111111111},
+        LLM_PROVIDER="openai",
         OPENAI_API_KEY="sk-offline-selfcheck",
         OPENAI_MODEL="gpt-6-luna",
         GOOGLE_SHEET_ID="dummy-sheet-id",
     )
     model = create_chat_model(settings, timeout=60.0)
     assert isinstance(model, BaseChatModel)
+
+    # A typo in LLM_PROVIDER fails at Settings() with a did-you-mean hint
+    # (this exact failure once looked like ".env is not being read").
+    try:
+        Settings(
+            _env_file=None,
+            TELEGRAM_BOT_TOKEN="x" * 30,
+            ALLOWED_USER_IDS={111111111},
+            LLM_PROVIDER="deepseekkk",
+            GOOGLE_SHEET_ID="dummy-sheet-id",
+        )
+    except ValidationError as exc:
+        assert "Did you mean 'deepseek'" in str(exc), "the typo hint should name the close match"
+    else:
+        raise AssertionError("A typo in LLM_PROVIDER should fail validation")
 
     # deepseek: the same ChatOpenAI client, pointed at the DeepSeek endpoint.
     deepseek = settings.model_copy(
@@ -342,8 +363,10 @@ def check_llm_factory() -> None:
 def check_engine_construction() -> None:
     """AIEngine builds all chains and the agent offline — no API keys, no network."""
     settings = Settings(
+        _env_file=None,
         TELEGRAM_BOT_TOKEN="x" * 30,
         ALLOWED_USER_IDS={111111111},
+        LLM_PROVIDER="openai",
         OPENAI_API_KEY="sk-offline-selfcheck",
         OPENAI_MODEL="gpt-6-luna",
         GOOGLE_SHEET_ID="dummy-sheet-id",
