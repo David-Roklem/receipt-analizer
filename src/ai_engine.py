@@ -11,6 +11,12 @@ Cost-saving decisions (on purpose):
   weak (see is_weak_extraction);
 - receipt photos are resized to 1024px / JPEG-80 before upload — fewer input tokens;
 - the chat history of the agent is trimmed (pre_model_hook + RemoveMessage).
+
+Logging: every LLM call (receipt extraction, agent answers, the digest) lands
+in the log with the model name, the duration and a result summary — "which
+model read this receipt and what did it see" must be answerable from the
+log file alone, because the provider and the models are .env settings that
+change without touching the code.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ import datetime as dt
 import io
 import json
 import logging
+import time
 import warnings
 from typing import Any
 
@@ -152,21 +159,30 @@ def compress_receipt_image(raw: bytes) -> bytes:
         return buffer.getvalue()
 
 
-def is_weak_extraction(extraction: ReceiptExtraction) -> bool:
-    """True if the primary (cheap) vision model result is not good enough
-    and deserves one retry with the more accurate fallback model.
+def weak_extraction_reason(extraction: ReceiptExtraction) -> str | None:
+    """Why the primary vision model result counts as weak; None when it is
+    good enough. The reason string goes into the log, so a fallback retry is
+    always explainable after the fact.
 
     Weak means: the receipt was declared unreadable, the item list is empty,
     some item names were not read ("unclear"), or the merchant is missing.
     """
     if not extraction.is_readable:
-        return True
+        return f"unreadable ({extraction.unreadable_reason or 'no reason given'})"
     items = (extraction.items_summary or "").strip().lower()
     if not items:
-        return True
+        return "the item list is empty"
     if "unclear" in items or "unreadable" in items:
-        return True
-    return not extraction.merchant
+        return "some item names were not read"
+    if not extraction.merchant:
+        return "the merchant is missing"
+    return None
+
+
+def is_weak_extraction(extraction: ReceiptExtraction) -> bool:
+    """True if the primary (cheap) vision model result is not good enough
+    and deserves one retry with the more accurate fallback model."""
+    return weak_extraction_reason(extraction) is not None
 
 
 class AIEngine:
@@ -174,19 +190,22 @@ class AIEngine:
 
     def __init__(self, sheets: SheetsClient, settings: Settings) -> None:
         self._sheets = sheets
-        self._settings = settings
 
-        # Vision: the cheap primary model first (gpt-6-luna by default), and a
-        # more accurate fallback model (gpt-6.1-terra by default) for one retry
-        # when the first result is weak. The factory picks the provider from
-        # LLM_PROVIDER; temperature is not set there (the gpt-6 models reject
-        # the parameter) and max_retries=0 is set there. The only API retry is
-        # .with_retry() on each chain (one repeat at most).
+        # Vision: the cheap primary model first (gpt-6-luna / deepseek-flash by
+        # default), and a fallback model for one retry when the first result is
+        # weak. The factory picks the provider from LLM_PROVIDER; temperature
+        # is not set there (the gpt-6 models reject the parameter) and
+        # max_retries=0 is set there. The only API retry is .with_retry() on
+        # each chain (one repeat at most).
+        #
+        # The model names are resolved once and kept for the logs — the whole
+        # point of the detailed logging is that every record answers "which
+        # model actually processed this".
+        self._vision_model = settings.primary_model
+        self._fallback_model = settings.fallback_model
+        self._chat_model = settings.primary_model  # the ReAct agent and the digest
         vision_llm = create_chat_model(settings, timeout=60.0)
-        fallback_settings = settings.model_copy(
-            update={"OPENAI_MODEL": settings.OPENAI_FALLBACK_MODEL}
-        )
-        fallback_llm = create_chat_model(fallback_settings, timeout=90.0)
+        fallback_llm = create_chat_model(settings, timeout=90.0, model=self._fallback_model)
         # LCEL chain: system prompt + multimodal message -> a Pydantic schema.
         receipt_prompt = ChatPromptTemplate.from_messages(
             [
@@ -237,27 +256,62 @@ class AIEngine:
             pre_model_hook=trim_history,
         )
         logger.info(
-            "AIEngine ready: provider=%s, model=%s, fallback model=%s, agent history=%s messages",
+            "AIEngine ready: provider=%s, vision model=%s, fallback model=%s, "
+            "chat model=%s, agent history=%s messages",
             settings.LLM_PROVIDER,
-            settings.OPENAI_MODEL,
-            settings.OPENAI_FALLBACK_MODEL,
+            self._vision_model,
+            self._fallback_model,
+            self._chat_model,
             history_limit,
         )
 
     async def extract_receipt(self, image_bytes: bytes) -> ReceiptExtraction:
         """Compress the photo and extract receipt data: the primary vision
-        model first, one retry with the fallback model if the result is weak."""
+        model first, one retry with the fallback model if the result is weak.
+
+        Every attempt is logged with the model name, the duration and the
+        extracted values (see the Logging note in the module docstring).
+        """
         compressed = compress_receipt_image(image_bytes)
         message = self._receipt_message(compressed)
+
+        started = time.monotonic()
         extraction = await self._invoke_extraction(self._extraction_chain, message)
-        if not is_weak_extraction(extraction):
+        self._log_extraction("primary", self._vision_model, time.monotonic() - started, extraction)
+
+        weak_reason = weak_extraction_reason(extraction)
+        if weak_reason is None:
             return extraction
         logger.info(
-            "Weak result from %s — retrying once with %s",
-            self._settings.OPENAI_MODEL,
-            self._settings.OPENAI_FALLBACK_MODEL,
+            "Weak extraction from %s: %s — retrying once with %s",
+            self._vision_model,
+            weak_reason,
+            self._fallback_model,
         )
-        return await self._invoke_extraction(self._fallback_chain, message)
+        started = time.monotonic()
+        extraction = await self._invoke_extraction(self._fallback_chain, message)
+        self._log_extraction(
+            "fallback", self._fallback_model, time.monotonic() - started, extraction
+        )
+        return extraction
+
+    def _log_extraction(
+        self, attempt: str, model: str, seconds: float, extraction: ReceiptExtraction
+    ) -> None:
+        """One INFO line per vision call: enough to audit the recognition later."""
+        logger.info(
+            "Receipt extraction (%s): model=%s, %.1fs, readable=%s, merchant=%r, "
+            "total=%s, currency=%r, category=%r, items=%d chars",
+            attempt,
+            model,
+            seconds,
+            extraction.is_readable,
+            extraction.merchant,
+            extraction.total_amount,
+            extraction.currency,
+            extraction.category,
+            len(extraction.items_summary or ""),
+        )
 
     def _receipt_message(self, compressed: bytes) -> HumanMessage:
         """The multimodal user message with the compressed receipt photo."""
@@ -280,6 +334,13 @@ class AIEngine:
 
     async def chat(self, thread_id: str | int, text: str) -> str:
         """Send a user question to the ReAct agent; thread_id = Telegram chat id."""
+        logger.info(
+            "Agent question (chat %s, model %s): %.300s",
+            thread_id,
+            self._chat_model,
+            text,
+        )
+        started = time.monotonic()
         result = await self._agent.ainvoke(
             {"messages": [HumanMessage(content=text)]},
             config={"configurable": {"thread_id": str(thread_id)}},
@@ -291,13 +352,24 @@ class AIEngine:
                     content = "".join(
                         part.get("text", "") for part in content if isinstance(part, dict)
                     )
-                return str(content).strip()
+                answer = str(content).strip()
+                logger.info("Agent answered in %.1fs: %.300s", time.monotonic() - started, answer)
+                return answer
+        logger.warning("The agent produced no answer in %.1fs", time.monotonic() - started)
         return "Could not get an answer — try rephrasing the question."
 
     async def generate_monthly_digest(self, summary_json: str) -> str:
         """Turn a compact monthly JSON summary into a human-readable digest."""
+        started = time.monotonic()
         result = await self._digest_chain.ainvoke({"summary_json": summary_json})
-        return str(result).strip()
+        digest = str(result).strip()
+        logger.info(
+            "Monthly digest: model=%s, %.1fs, %d chars",
+            self._chat_model,
+            time.monotonic() - started,
+            len(digest),
+        )
+        return digest
 
     def _build_tools(self) -> list[BaseTool]:
         """Agent tools: two for reading/aggregating Google Sheets, one for writing."""

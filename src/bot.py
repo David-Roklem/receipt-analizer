@@ -283,14 +283,28 @@ async def _process_receipt(
     file_id: str,
     file_unique_id: str = "",
 ) -> None:
-    """The full flow: download -> compress -> recognize -> save -> confirmation card."""
+    """The full flow: download -> compress -> recognize -> save -> confirmation card.
+
+    The pipeline steps are logged (photo received, recognition outcome,
+    duplicates, the saved row), and the per-model recognition details come
+    from engine.extract_receipt — together they trace any receipt end to end.
+    """
     status = await message.answer("🔍 Analyzing the receipt…")
     await _typing(bot, message)
     try:
         file = await bot.get_file(file_id)
         buffer = io.BytesIO()
         await bot.download_file(file.file_path, destination=buffer)
-        extraction = await engine.extract_receipt(buffer.getvalue())
+        image_bytes = buffer.getvalue()
+        user_id = message.from_user.id if message.from_user else "unknown"
+        logger.info(
+            "Receipt photo from user %s (chat %s, file %s): %d KB",
+            user_id,
+            message.chat.id,
+            file_unique_id or file.file_id,
+            max(len(image_bytes) // 1024, 1),
+        )
+        extraction = await engine.extract_receipt(image_bytes)
     except Exception:
         logger.exception("Error while processing a receipt photo")
         await _safe_edit(
@@ -300,6 +314,7 @@ async def _process_receipt(
         return
     if not extraction.is_readable or extraction.total_amount is None:
         reason = extraction.unreadable_reason or "the receipt is unreadable"
+        logger.warning("Receipt %s rejected: %s", file_unique_id or file.file_id, reason)
         await _safe_edit(status, UNRECOGNIZED_TEMPLATE.format(reason=reason))
         return
 
@@ -320,6 +335,11 @@ async def _process_receipt(
         logger.exception("Duplicate check failed; saving without it")
         duplicates = []
     if duplicates:
+        logger.info(
+            "Receipt %s: %d possible duplicate(s) found — asking the user",
+            file_unique_id,
+            len(duplicates),
+        )
         key = _park_duplicate(record)
         await _safe_edit(
             status,
@@ -361,6 +381,15 @@ async def _process_receipt(
                 ]
             ]
         )
+    logger.info(
+        "Expense saved: %s — %s %s (%s), tab %r row %s",
+        record.merchant,
+        money(record.amount),
+        record.currency,
+        record.category,
+        tab,
+        row_index,
+    )
     await _safe_edit(status, _format_expense_card(record, tab, row_index), reply_markup=keyboard)
 
 
