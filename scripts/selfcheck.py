@@ -35,7 +35,7 @@ from pydantic import ValidationError
 import src.bot  # noqa: F401  (checks that the whole bot module imports)
 from src.ai_engine import AIEngine, compress_receipt_image, is_weak_extraction
 from src.config import Settings
-from src.llm import ProviderNotAvailableError, create_chat_model
+from src.llm import ProviderNotAvailableError, create_chat_model, structured_output_method
 from src.logging_config import DailySizeRotatingFileHandler
 from src.monthly_report import build_summary
 from src.schemas import (
@@ -357,6 +357,17 @@ def check_llm_factory() -> None:
         pass
     else:
         raise AssertionError("An unknown provider should have raised ValueError")
+
+    # The structured-output method per provider: OpenAI's native json_schema
+    # is a guarantee of their API only; tool calling for everything else
+    # (deepseek silently ignores json_schema strictness and sometimes wraps
+    # the JSON in ```json fences, which crashes the strict post-parser).
+    assert structured_output_method(settings) == "json_schema"
+    relay = settings.model_copy(
+        update={"OPENAI_BASE_URL": "https://openrouter.example/api/v1"}
+    )
+    assert structured_output_method(relay) == "function_calling"
+    assert structured_output_method(deepseek) == "function_calling"
     print("✓ LLM factory: openai/deepseek build, missing keys and future providers raise")
 
 

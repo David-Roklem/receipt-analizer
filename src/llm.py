@@ -5,7 +5,9 @@ Ready now:
   at any OpenAI-compatible endpoint — OpenRouter, vLLM, Ollama, ...);
 - deepseek — also ChatOpenAI, but with the DeepSeek base_url and key:
   their API is OpenAI-compatible and deepseek-flash (DeepSeek-V4.1) accepts
-  images in chat completions, so receipt photos work with no extra package.
+  images in chat completions, so receipt photos work with no extra package;
+  the structured-output method per provider is also decided here (see
+  structured_output_method below).
 Kept for the future: anthropic and gemini — their packages are intentionally
 NOT added to the dependencies; the branches below fail with a clear hint
 about what to install.
@@ -21,7 +23,9 @@ How to add a provider (3 steps, nothing else in the project changes):
                 chosen, and others do not pay for an unused dependency).
 
 The rest of the code (prompts, Pydantic schemas, LCEL chains, the LangGraph
-agent, reports) is provider-agnostic: it only sees the BaseChatModel interface.
+agent, reports) is provider-agnostic: it only sees the BaseChatModel
+interface. The single exception: the with_structured_output() method is
+picked per provider by structured_output_method() below.
 """
 
 from __future__ import annotations
@@ -33,6 +37,28 @@ from .config import Settings
 
 class ProviderNotAvailableError(RuntimeError):
     """The provider is declared, but its package/settings are not wired up yet."""
+
+
+def structured_output_method(settings: Settings) -> str:
+    """The with_structured_output() method the provider actually honors.
+
+    langchain-openai defaults to method="json_schema" — OpenAI's native
+    strict Structured Outputs, where the API itself guarantees clean JSON.
+    DeepSeek (and any OpenAI-compatible relay behind OPENAI_BASE_URL:
+    OpenRouter, vLLM, ...) accepts the parameter but does NOT enforce it —
+    the model sometimes wraps the JSON in ```json fences, and the OpenAI
+    SDK's strict post-parser then dies with "Invalid JSON" mid-chain.
+    Tool calling (method="function_calling") is the mode those endpoints
+    support reliably: the JSON arrives as tool-call arguments, which are
+    parsed separately from the free-form content.
+
+    Note for future providers (anthropic, gemini): their
+    with_structured_output signatures differ from langchain-openai — pick
+    the approach where the chains are built when wiring them up.
+    """
+    if settings.LLM_PROVIDER == "openai" and not settings.OPENAI_BASE_URL:
+        return "json_schema"
+    return "function_calling"
 
 
 def create_chat_model(

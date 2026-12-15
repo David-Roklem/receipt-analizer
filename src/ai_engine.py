@@ -47,7 +47,7 @@ from langgraph.prebuilt import create_react_agent
 from PIL import Image, ImageOps
 
 from .config import Settings
-from .llm import create_chat_model
+from .llm import create_chat_model, structured_output_method
 from .schemas import CATEGORIES, Expense, ReceiptExtraction, money, month_bounds, normalize_date
 from .sheets import SheetsClient
 
@@ -214,13 +214,19 @@ class AIEngine:
                 MessagesPlaceholder("messages"),
             ]
         )
+        # The structured-output method depends on the provider: OpenAI's
+        # native json_schema is strictly enforced by their API, but DeepSeek
+        # (and OpenAI-compatible relays) only supports it nominally — see
+        # structured_output_method in src/llm.py.
+        structured_method = structured_output_method(settings)
         self._extraction_chain: Runnable = (
             receipt_prompt
-            | vision_llm.with_structured_output(ReceiptExtraction).with_retry(stop_after_attempt=2)
+            | vision_llm.with_structured_output(ReceiptExtraction, method=structured_method)
+            .with_retry(stop_after_attempt=2)
         )
         self._fallback_chain: Runnable = (
             receipt_prompt
-            | fallback_llm.with_structured_output(ReceiptExtraction)
+            | fallback_llm.with_structured_output(ReceiptExtraction, method=structured_method)
             .with_retry(stop_after_attempt=2)
         )
 
@@ -258,11 +264,12 @@ class AIEngine:
         )
         logger.info(
             "AIEngine ready: provider=%s, vision model=%s, fallback model=%s, "
-            "chat model=%s, agent history=%s messages",
+            "chat model=%s, structured output=%s, agent history=%s messages",
             settings.LLM_PROVIDER,
             self._vision_model,
             self._fallback_model,
             self._chat_model,
+            structured_method,
             history_limit,
         )
 

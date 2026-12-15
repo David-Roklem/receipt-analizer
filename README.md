@@ -321,6 +321,14 @@ monthly digest all work through the same `ChatOpenAI` client pointed at
 - **Pricing** (per 1M tokens, see api-docs.deepseek.com for current): input
   $0.15 off-peak / $0.30 peak, output $0.60–$1.20 — several times cheaper
   than the OpenAI vision models per receipt.
+- **Structured extraction runs through tool calling**, not the JSON
+  response format: DeepSeek accepts OpenAI's `json_schema` parameter but
+  does not enforce it — the model occasionally wraps the JSON in ```json
+  fences, which crashes the strict parser. With tool calling the JSON
+  arrives as tool-call arguments and parses cleanly (same route the ReAct
+  agent already uses). `structured_output_method()` in `src/llm.py` picks
+  the mode: native `json_schema` for the real OpenAI endpoint, tool
+  calling for DeepSeek and any `OPENAI_BASE_URL` relay.
 - **The fallback tier**: `deepseek-v4-pro` (the other current model) has no
   vision, so `DEEPSEEK_FALLBACK_MODEL` defaults to flash itself — the weak
   extraction retry re-asks the same model. At flash prices that retry is
