@@ -26,14 +26,36 @@ class Settings(BaseSettings):
     ALLOWED_USER_IDS: set[int]
 
     # --- LLM provider (picked by the factory in src/llm.py) ---
+    # openai | deepseek; anthropic/gemini are kept for the future (see src/llm.py)
     LLM_PROVIDER: str = "openai"
 
     # --- OpenAI (settings for the "openai" provider) ---
-    OPENAI_API_KEY: str
+    # The key is checked in src/llm.py when the provider is selected, so a
+    # deepseek-only setup does not need an OpenAI key at all.
+    # Key: https://platform.openai.com/api-keys
+    OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-6-luna"
     # The more accurate (and pricier) vision model for the single retry when
     # the primary model's extraction is weak; see src/ai_engine.py.
     OPENAI_FALLBACK_MODEL: str = "gpt-6.1-terra"
+    # Optional: any OpenAI-compatible endpoint (OpenRouter, vLLM, Ollama, ...);
+    # empty means the official https://api.openai.com
+    OPENAI_BASE_URL: str = ""
+
+    # --- DeepSeek (settings for the "deepseek" provider) ---
+    # DeepSeek serves an OpenAI-compatible chat completions API, and
+    # deepseek-flash (DeepSeek-V4.1) reads receipt photos directly in it
+    # (see "Model choice" in the README). The key is checked in src/llm.py.
+    # Key: https://platform.deepseek.com/api_keys
+    DEEPSEEK_API_KEY: str = ""
+    DEEPSEEK_MODEL: str = "deepseek-flash"
+    # The vision model for the single weak-extraction retry. deepseek-flash
+    # is currently the only DeepSeek model with vision, so by default the
+    # retry re-asks the same model (its default sampling may still give a
+    # better second answer).
+    DEEPSEEK_FALLBACK_MODEL: str = "deepseek-flash"
+    # Override only when using a proxy/relay in front of the DeepSeek API
+    DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
 
     # --- Google Sheets ---
     GOOGLE_SHEET_ID: str
@@ -94,6 +116,27 @@ class Settings(BaseSettings):
         if not ids:
             raise ValueError("ALLOWED_USER_IDS is empty — add at least one Telegram user id")
         return ids
+
+    @property
+    def primary_model(self) -> str:
+        """The primary model name of the active provider (vision, agent, digest).
+
+        Lives here so the rest of the code stays provider-agnostic: the
+        factory in src/llm.py and the log lines in src/ai_engine.py both
+        resolve the name through this property instead of OPENAI_/DEEPSEEK_
+        fields scattered around.
+        """
+        if self.LLM_PROVIDER == "deepseek":
+            return self.DEEPSEEK_MODEL
+        return self.OPENAI_MODEL
+
+    @property
+    def fallback_model(self) -> str:
+        """The vision model for the single weak-extraction retry
+        (see src/ai_engine.py), resolved for the active provider."""
+        if self.LLM_PROVIDER == "deepseek":
+            return self.DEEPSEEK_FALLBACK_MODEL
+        return self.OPENAI_FALLBACK_MODEL
 
     @property
     def google_credentials_file(self) -> Path:

@@ -288,7 +288,7 @@ def check_logging_degradation() -> None:
 
 
 def check_llm_factory() -> None:
-    """The factory: openai builds offline, future providers fail clearly."""
+    """The factory: openai and deepseek build offline, others fail clearly."""
     settings = Settings(
         TELEGRAM_BOT_TOKEN="x" * 30,
         ALLOWED_USER_IDS={111111111},
@@ -298,6 +298,27 @@ def check_llm_factory() -> None:
     )
     model = create_chat_model(settings, timeout=60.0)
     assert isinstance(model, BaseChatModel)
+
+    # deepseek: the same ChatOpenAI client, pointed at the DeepSeek endpoint.
+    deepseek = settings.model_copy(
+        update={"LLM_PROVIDER": "deepseek", "DEEPSEEK_API_KEY": "sk-offline-deepseek"}
+    )
+    ds_model = create_chat_model(deepseek, timeout=60.0)
+    assert isinstance(ds_model, BaseChatModel)
+    assert getattr(ds_model, "model_name", "") == "deepseek-flash", ds_model.model_name
+    assert "api.deepseek.com" in str(getattr(ds_model, "openai_api_base", ""))
+    # model= override (how the fallback vision tier is built)
+    override = create_chat_model(deepseek, timeout=60.0, model="deepseek-v4-pro")
+    assert getattr(override, "model_name", "") == "deepseek-v4-pro", override.model_name
+
+    # A selected provider without its key must fail with a clear message.
+    no_key = settings.model_copy(update={"LLM_PROVIDER": "deepseek"})
+    try:
+        create_chat_model(no_key, timeout=60.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("deepseek without DEEPSEEK_API_KEY should have raised ValueError")
 
     for provider in ("anthropic", "gemini"):
         future = settings.model_copy(update={"LLM_PROVIDER": provider})
@@ -315,7 +336,7 @@ def check_llm_factory() -> None:
         pass
     else:
         raise AssertionError("An unknown provider should have raised ValueError")
-    print("✓ LLM factory: openai builds, future providers raise a clear error")
+    print("✓ LLM factory: openai/deepseek build, missing keys and future providers raise")
 
 
 def check_engine_construction() -> None:
@@ -330,7 +351,14 @@ def check_engine_construction() -> None:
     sheets = SheetsClient(sheet_id="dummy", credentials_file=Path("credentials.json"))
     engine = AIEngine(sheets=sheets, settings=settings)
     assert engine is not None
-    print("✓ AIEngine: chains and the agent build (no network, no tokens)")
+
+    # The same chains must build with the deepseek provider selected.
+    deepseek = settings.model_copy(
+        update={"LLM_PROVIDER": "deepseek", "DEEPSEEK_API_KEY": "sk-offline-deepseek"}
+    )
+    deepseek_engine = AIEngine(sheets=sheets, settings=deepseek)
+    assert deepseek_engine is not None
+    print("✓ AIEngine: chains and the agent build for openai and deepseek (no network)")
 
 
 async def check_agent_graph() -> None:

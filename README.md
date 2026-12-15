@@ -97,7 +97,9 @@ uv downloads Python (if needed), creates `.venv` and locks the versions in
 3. Get your numeric id from [@userinfobot](https://t.me/userinfobot) — this is
    `ALLOWED_USER_IDS`.
 
-### 4. Get the OpenAI key
+### 4. Get an LLM key (OpenAI or DeepSeek)
+
+**OpenAI** (default):
 
 1. Go to [platform.openai.com](https://platform.openai.com/) → **API keys** →
    *Create new secret key*.
@@ -106,6 +108,13 @@ uv downloads Python (if needed), creates `.venv` and locks the versions in
    **gpt-6.1-terra** is substantially pricier and runs only when the first
    pass is weak (see "Model choice" and openai.com/pricing for current
    prices).
+
+**DeepSeek** (cheaper alternative):
+
+1. Go to [platform.deepseek.com](https://platform.deepseek.com/) → **API keys**.
+2. In `.env`, set `LLM_PROVIDER=deepseek` and `DEEPSEEK_API_KEY`. The bot then
+   runs on **deepseek-flash** for everything, including receipt photos (see
+   "Model choice"), so no OpenAI key is needed at all.
 
 ### 5. Set up Google Sheets
 
@@ -138,9 +147,10 @@ new tab automatically.
 copy .env.example .env
 ```
 
-Open `.env` and fill in: the bot token, your id, the OpenAI key, the
-spreadsheet id. Do not forget `TIMEZONE` (for example `Asia/Yerevan` or
-`Europe/Moscow`) — the report start hour depends on it.
+Open `.env` and fill in: the bot token, your id, the LLM key (OpenAI or
+DeepSeek — see step 4), the spreadsheet id. Do not forget `TIMEZONE` (for
+example `Asia/Yerevan` or `Europe/Moscow`) — the report start hour depends
+on it.
 
 ### 7. Run the bot
 
@@ -262,13 +272,23 @@ Notes:
 
 - The model: `OPENAI_MODEL` in `.env` (default `gpt-6-luna`); the fallback
   vision model: `OPENAI_FALLBACK_MODEL` in `.env` (default `gpt-6.1-terra`).
-- The provider: `LLM_PROVIDER=openai` in `.env`. The single place where the
-  choice is made is the `create_chat_model()` factory in `src/llm.py`; the
-  rest of the code (prompts, schemas, chains, the agent) does not care about
-  the provider.
+- The provider: `LLM_PROVIDER=openai` or `deepseek` in `.env`. The single
+  place where the choice is made is the `create_chat_model()` factory in
+  `src/llm.py`; the rest of the code (prompts, schemas, chains, the agent)
+  does not care about the provider.
+- DeepSeek: `DEEPSEEK_MODEL` (default `deepseek-flash`),
+  `DEEPSEEK_FALLBACK_MODEL`, `DEEPSEEK_API_KEY`, and optional
+  `DEEPSEEK_BASE_URL` (a proxy/relay). Both providers use the same
+  `langchain-openai` client — the DeepSeek API is OpenAI-compatible.
+- `OPENAI_BASE_URL` can point the openai provider at any other
+  OpenAI-compatible endpoint (OpenRouter, vLLM, Ollama, ...).
 - `anthropic` and `gemini` are kept for the future: their packages are
   intentionally not in the dependencies. If you select one, the bot explains
   what to install (the branch template is in the comments of `src/llm.py`).
+
+Whichever provider is active, every LLM call is logged with the model name
+and the result summary (see `logs/bot.log`): receipt extraction attempts
+(primary/fallback), agent answers, the monthly digest.
 
 ### Model choice: luna vs terra
 
@@ -289,6 +309,28 @@ Experiment results on real receipts (Armenian text):
   models **reject the `temperature` parameter**. Extraction is therefore
   nondeterministic — the same photo can yield slightly different item names
   between runs.
+
+### DeepSeek: one model for everything
+
+With `LLM_PROVIDER=deepseek` the whole bot runs on **deepseek-flash**
+(DeepSeek-V4.1): their API is OpenAI-compatible, and flash reads images
+directly in chat completions — receipt photos, the ReAct agent, and the
+monthly digest all work through the same `ChatOpenAI` client pointed at
+`https://api.deepseek.com`.
+
+- **Pricing** (per 1M tokens, see api-docs.deepseek.com for current): input
+  $0.15 off-peak / $0.30 peak, output $0.60–$1.20 — several times cheaper
+  than the OpenAI vision models per receipt.
+- **The fallback tier**: `deepseek-v4-pro` (the other current model) has no
+  vision, so `DEEPSEEK_FALLBACK_MODEL` defaults to flash itself — the weak
+  extraction retry re-asks the same model. At flash prices that retry is
+  negligible; set the variable to another vision-capable model if one
+  appears.
+- Thinking mode is on by default in flash and is left as is — it usually
+  helps extraction accuracy; the docs describe how to switch it if needed.
+- The separate DeepSeek **OCR API** (`/v1/tools/ocr`, file parsing) is not
+  used: it returns plain text without categories/structure, while the chat
+  model returns the full `ReceiptExtraction` schema in one call.
 
 ## How the budget is saved
 

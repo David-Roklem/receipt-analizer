@@ -2,13 +2,14 @@
 
 Cost-saving decisions (on purpose):
 - provider and model come from .env through the factory in src/llm.py
-  (default: gpt-6-luna, the cheapest OpenAI vision model);
+  (default: gpt-6-luna, the cheapest OpenAI vision model; LLM_PROVIDER=deepseek
+  switches everything to deepseek-flash — it also reads receipt photos);
 - temperature is not set at all (the gpt-6 models reject the parameter — see
   README, "Model choice"); at most one retry per chain
   (.with_retry(stop_after_attempt=2));
-- two-tier vision: the cheap primary model runs first, and the more accurate
-  OPENAI_FALLBACK_MODEL is called at most once, only when the first result is
-  weak (see is_weak_extraction);
+- two-tier vision: the cheap primary model runs first, and the fallback
+  model (OPENAI_FALLBACK_MODEL / DEEPSEEK_FALLBACK_MODEL) is called at most
+  once, only when the first result is weak (see is_weak_extraction);
 - receipt photos are resized to 1024px / JPEG-80 before upload — fewer input tokens;
 - the chat history of the agent is trimmed (pre_model_hook + RemoveMessage).
 
