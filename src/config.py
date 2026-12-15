@@ -27,7 +27,7 @@ class Settings(BaseSettings):
 
     # --- LLM provider (picked by the factory in src/llm.py) ---
     # openai | deepseek; anthropic/gemini are kept for the future (see src/llm.py)
-    LLM_PROVIDER: str = "openai"
+    LLM_PROVIDER: str = "deepseek"
 
     # --- OpenAI (settings for the "openai" provider) ---
     # The key is checked in src/llm.py when the provider is selected, so a
