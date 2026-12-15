@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 MAX_FILE_SIZE = 20 * 1024 * 1024  # Telegram Bot API: getFile allows files up to 20 MB
 TELEGRAM_TEXT_LIMIT = 4096
+DEFAULT_PARSE_MODE = Default("parse_mode")
 
 WELCOME = (
     "👋 Hi! I'm a receipt-based expense tracking bot.\n\n"
@@ -452,7 +453,7 @@ def _clip(text: str) -> str:
 async def _safe_edit(
     status: Message,
     text: str,
-    parse_mode: str | Default | None = Default("parse_mode"),
+    parse_mode: str | Default | None = DEFAULT_PARSE_MODE,
     reply_markup: object = None,
 ) -> None:
     """Edit the status message, logging failures instead of raising.
