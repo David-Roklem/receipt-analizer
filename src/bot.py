@@ -21,7 +21,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
-from aiogram.client.default import DefaultBotProperties
+from aiogram.client.default import Default, DefaultBotProperties
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.filters import Command
 from aiogram.types import (
@@ -450,8 +450,16 @@ def _clip(text: str) -> str:
 
 
 async def _safe_edit(
-    status: Message, text: str, parse_mode: str | None = None, reply_markup: object = None
+    status: Message,
+    text: str,
+    parse_mode: str | Default | None = Default("parse_mode"),
+    reply_markup: object = None,
 ) -> None:
+    """Edit the status message, logging failures instead of raising.
+
+    ``parse_mode`` defaults to aiogram's ``Default`` sentinel so that unset means
+    "bot-level default" (HTML); an explicit ``None`` still disables parsing.
+    """
     try:
         await status.edit_text(_clip(text), parse_mode=parse_mode, reply_markup=reply_markup)
     except Exception:
