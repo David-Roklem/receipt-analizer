@@ -14,3 +14,4 @@ logs/
 .vscode/
 .ruff_cache
 *test.py
+*mp4
