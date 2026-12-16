@@ -7,6 +7,13 @@ and the full item list → the record goes to the month's own tab in Google
 Sheets. You can ask about your expenses in plain text, and on the 1st of
 each month the bot sends you an analytical digest for the previous month.
 
+## Demo
+
+[![A screen recording demonstrating the bot's work](screen_recording_bot_work_demonstration.mp4)](screen_recording_bot_work_demonstration.mp4)
+
+A short screen recording of the full flow: a receipt photo → the extracted
+expense card → the record in the Google spreadsheet.
+
 ## Features
 
 - 📷 **Receipt photo → a structured record.** The image is compressed to
