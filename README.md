@@ -9,7 +9,7 @@ each month the bot sends you an analytical digest for the previous month.
 
 ## Demo
 
-[![A screen recording demonstrating the bot's work](screen_recording_bot_work_demonstration.mp4)](screen_recording_bot_work_demonstration.mp4)
+https://github.com/user-attachments/assets/17e017b8-32ed-4e3e-83c8-6e7df04614a6
 
 A short screen recording of the full flow: a receipt photo → the extracted
 expense card → the record in the Google spreadsheet.
